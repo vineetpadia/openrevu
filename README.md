@@ -1,409 +1,76 @@
 # OpenRevu
 
-OpenRevu is a free PDF tool. You use it to mark up drawings, measure quantities, and review documents.
-It runs on Linux, macOS, and Windows. Its workflow follows Bluebeam Revu.
+**Open-source PDF markup, takeoff and review for construction drawings.** Measure a plan, price materials and labor, compare revisions, or review a sheet with a colleague. OpenRevu runs locally on Windows, macOS and Linux. No account or subscription required.
 
-OpenRevu is not connected to Bluebeam, Inc.
+[Download v0.5.0](#download) · [Try the sample plan](#try-the-sample-plan) · [User guide](docs/guide.md) · [Report an issue](https://github.com/vineetpadia/openrevu/issues)
 
-![OpenRevu main window with markups and measurements](docs/main-window.png)
+![Riverbend floor plan in OpenRevu with three color-coded rooms, a revision cloud, 676 square feet of carpet tile, 52 feet of trim and three doors](docs/main-window.png)
 
-## Status
+## Download
 
-OpenRevu is a beta. It is not a full replacement for Bluebeam Revu.
-Read the section "Known limits" before you use it for important work.
+Choose one **v0.5.0** desktop package. Python is included.
 
-- The automatic tests pass on Linux, macOS, and Windows.
-- The packaged program starts and passes a self-test on all three systems.
-- Nobody has used the window by hand on macOS or Windows.
-- Test the software on your own files before you depend on it.
+| Platform | Download | Install |
+| --- | --- | --- |
+| Windows x64 | [Windows Setup](https://github.com/vineetpadia/openrevu/releases/download/v0.5.0/OpenRevu-0.5.0-Windows-Setup.exe) | Run Setup, then open OpenRevu from the Start menu. |
+| macOS · Apple Silicon | [Mac app](https://github.com/vineetpadia/openrevu/releases/download/v0.5.0/OpenRevu-0.5.0-macOS-app.zip) | Extract the ZIP and move `OpenRevu.app` to Applications. Not for Intel Macs. |
+| Linux x86-64 | [Linux installer](https://github.com/vineetpadia/openrevu/releases/download/v0.5.0/OpenRevu-0.5.0-Linux-Install.tar.gz) | Extract into a new folder. Run `sh Install.sh` there as your normal user. Tested on Ubuntu 22.04. |
 
-## Install
+Windows and macOS builds are unsigned. System policy may warn or block installation. See [all release files and checksums](https://github.com/vineetpadia/openrevu/releases/latest) or [installation and removal instructions](packaging/README.md).
 
-### Packaged program (no Python needed)
+**Beta:** Work on copies and verify measurements before using them in a bid. See [known limits](docs/guide.md#known-limits).
 
-Download the matching desktop package from the [latest release](https://github.com/vineetpadia/openrevu/releases/latest). You do not need Python. Don't download the source code ZIP to install the app.
+## Try the sample plan
 
-- **Windows:** Run `*-Windows-Setup.exe` for a Start menu shortcut and uninstall entry. For portable use, extract the Windows ZIP and run `OpenRevu.exe` inside the extracted OpenRevu folder.
-- **Linux:** Extract `*-Linux-Install.tar.gz` to a new folder. Run `sh Install.sh` there as your normal user. Or run `./OpenRevu/OpenRevu` from the extracted folder.
-- **macOS:** Extract `*-macOS-app.zip` and move OpenRevu.app into Applications. Check the CPU architecture in the release notes first.
+[Download Riverbend Studio](https://raw.githubusercontent.com/vineetpadia/openrevu/master/docs/riverbend.pdf) to follow along. This three-sheet PDF contains the unmarked drawings from the screenshots, with the scale already set to **¼ inch = 1 foot**.
 
-Keep the whole extracted folder for portable builds. Windows and macOS builds are unsigned and may be blocked by system policy. See [desktop package details](packaging/README.md) for requirements and removal.
+1. **Check the scale.** On A-101, press **F8** to snap to vector endpoints. Use **Length** to measure the top edge of room 101 from grid 1 to grid 2. It should read **16 ft**. On your own drawings, calibrate against a known dimension first.
+2. **Measure the floor.** Pick **Area**, click the four corners of room 101 along the wall centerlines, and double-click the last corner to finish. The room is 16 × 13 ft, or **208 ft²**. Set the markup’s subject to `Carpet tile` in Properties.
+3. **Price the work.** Open **Measure → Takeoff & estimates → Assemblies**. Name an assembly `Floor finishes`, choose `Carpet tile`, and enter **$3.50** for material and **$1.25** for labor per square foot. Save it. Room 101 should total **$988**.
+4. **Count fixtures.** On E-101, choose **Measure → Find and count symbols**. Draw a tight box around one rectangular light, search the current page and review the matches before placing counts. There are **18 lights** to find.
 
-### From source
+The example below adds the other two rooms, trim and doors. Use **Spaces & legends** to assign room names and place a live summary on the sheet, or **Export CSV** for a spreadsheet.
 
-Use Python 3.12 (minimum 3.10).
+![Takeoff workspace with itemized materials and labor for three rooms, base trim and doors, totaling $4,638](docs/takeoff.png)
 
-```
-pip install -e .[test]
-```
+## Compare drawing revisions
 
-This command installs PyMuPDF and PyQt5. It also installs the optional packages for signatures and room fill.
+Press **F6** to pin the current drawing on the right, then switch tabs on the left. Pan and zoom together or turn off synchronization to inspect different details. In this example, the wall between the lab and studio moved **4 feet** between revisions A and B.
 
-Some functions need extra software:
+![Synchronized split view with the marked-up revision B on the left and the original revision A on the right](docs/split-view.png)
 
-| Function | What you need |
-|---|---|
-| OCR | The `tesseract` program on your PATH. Tested with version 5.5. |
-| PDF/A export | The `gs` (Ghostscript) program on your PATH. Tested with version 10.07. |
-| PDF/A check | The `verapdf` program on your PATH. Tested with version 1.31. |
-| Room fill | `numpy` and `scipy`. Install them with `pip install openrevu[fill]`. |
-| Digital signatures | `pyhanko`. Install it with `pip install openrevu[sign]`. |
+For a change report, use **Document → Compare with another PDF**. Match sheets by number or page position, adjust alignment, and export an overlay with editable revision clouds. Alignment corrects shifts, not rotation or scale changes.
 
-## Start
+**File → Projects & revisions** keeps a searchable local catalog of saved PDFs. Link each revision as a separate file. The `.orproj` catalog stores paths and extracted text, not backup copies of your drawings.
 
-Open the window:
+![Project browser showing floor, furniture and lighting plans for two revisions, with a Latest only filter](docs/projects.png)
 
-```
-openrevu drawing.pdf
-```
+## Review with a colleague
 
-You can open more than one file. Each file opens in its own tab.
-You can also drag a PDF onto the window.
+**File → Peer review** connects two computers directly over a trusted LAN or VPN. Both reviewers open identical saved copies of the same PDF. The host starts the review and shares the invitation privately. The second reviewer chooses **Join with an invitation**.
 
-Run a batch command without the window:
+![Peer review dialog ready to accept an invitation](docs/peer-review.png)
 
-```
-openrevu-cli --help
-```
+New shapes, notes, text boxes and ink sync over an encrypted connection, along with their replies and statuses. **The PDF, existing annotations and measurements stay local.** Each reviewer saves their own copy. Keep the invitation private and disconnect to revoke it. Read about [reconnection, conflicting edits and session limits](docs/guide.md#peer-review-beta).
 
-Show the version, or check that the program works without a window:
+## More tools
 
-```
-openrevu --version
-openrevu --selftest
+| Workflow | Where to start |
+| --- | --- |
+| Mark up drawings | [Drawing shortcuts](docs/guide.md#drawing-and-takeoff-shortcuts) for snapping, grouping, alignment and vertex editing. Save reusable shapes and measurements in the [Tool Chest](docs/guide.md#tool-chest). |
+| Manage sheet sets | [Sheets](docs/guide.md#sheets) for sheet detection, linked indexes, revision history and slip-sheet replacement. |
+| Prepare PDFs | [Document tools](docs/guide.md#document) for redaction, forms, flattening, encryption and OCR. OCR requires Tesseract; PDF/A export and validation require Ghostscript and veraPDF respectively. |
+| Automate repetitive work | [Batch commands and Python examples](docs/guide.md#batch-commands) for merging, comparing and reporting. |
+
+## Run from source
+
+Use Python 3.12 in a virtual environment. From the repository root:
+
+```sh
+python -m pip install -e ".[test]"
+openrevu docs/riverbend.pdf
 ```
 
-Run the tests:
+Run `python -m pytest -q` for the automated suite or `openrevu --selftest` for a startup, markup and save check. See the [manual test plan](docs/testing/MANUAL_TEST_PLAN.md) and [screenshot generator](docs/make_screenshots.py).
 
-```
-pytest
-```
-
-The tests do not open a visible window.
-
-## Window layout
-
-The window follows the Revu workflow.
-
-| Part | What it does |
-|---|---|
-| **Start page** | Shows when no file is open. Use it to open a file or pick a recent file. |
-| **Toolbar** | Open, save, undo, redo, Select, Pan, tool groups, zoom, and page buttons. |
-| **Tool groups** | **Shapes**, **Text & Review**, **Stamp & Sign**, and **Measure**. Each button remembers the last tool that you used. Click the arrow to see all tools in the group. |
-| **Properties toolbar** | Line colour, fill colour, width, and opacity. It changes the selected markup. If no markup is selected, it sets the values for new markups. |
-| **Left panel** | Thumbnails, Bookmarks, Search, and Layers. |
-| **Right panel** | Properties, Tool Chest, and Measurements. |
-| **Markups List** | A table of all markups, below the page. |
-| **Status bar** | Shows the scale of the page, the page number, and the zoom. |
-
-Point to an icon to see its name and shortcut.
-
-## Drawing and takeoff shortcuts
-
-The main toolbar stays focused on drawing. These tools appear in menus or when you select a markup:
-
-| Task | How |
-|---|---|
-| Snap to the drawing | **F8** toggles vector endpoints and line intersections for the active canvas. Hold **Alt** to bypass snapping; **Shift** constrains segments to 45° increments. Scanned pixels are not vectors. |
-| Edit a selection | **Ctrl/Shift-click** to add or remove items, or drag from empty space with Shift held. **Ctrl+A** selects the current page. Nudge with arrows (Shift for a larger step). |
-| Group or align | **Ctrl+G** groups on the page; **Ctrl+Shift+G** ungroups. Right-click a selection for alignment and distribution. Properties refer to the primary markup. |
-| Reshape | Select a line or polygon and drag a vertex. Alt-click a segment to insert a vertex or a handle to remove one where supported. |
-| Compare views | **F6** pins the current PDF on the right. Switch tabs on the left. Pan and zoom together, or uncheck **Sync** for independent views. F6 closes the reference and restores side panels. |
-| Count repeated symbols | **Measure → Find and count symbols**. Box one symbol, choose pages and sensitivity, review candidates and apply the checked counts in one undo step. Use symbols of the same size and orientation. |
-| Estimate quantities | **Measure → Takeoff & estimates**, also available from the Measurements panel. |
-| Organize projects | **File → Projects & revisions** opens or creates a local `.orproj` catalog. |
-
-### Takeoff & estimates
-
-- **Formula columns**: Add a numeric column such as `Unit price` from the Markups List header. Use `Value * [Unit price] * 1.1` for price with 10% waste. Missing inputs show `#ERR`. Formulas are read-only in Properties and included in exports.
-- **Assemblies**: Give a measured subject material and labor rates per unit. Matching rates stack when subject, measurement kind and unit all match. These are simple cost assemblies, not bills of materials. Formula columns do not change assembly rates.
-- **Spaces & legends**: Draw a named rectangular space. The smallest space containing the center of a markup wins. Draw a page or document legend to show quantities and costs. Legends refresh on edits and save. Use **Export CSV** for itemized estimates.
-- **Calibration**: When changing a scale with existing measurements, choose Recalculate, Keep values or Cancel. Recalculation updates affected quantities and labels in one undo step. Keeping values can mix calibrations. A measurement uses one scale at the mean of its vertices, not multiple partial scales. The most recently added matching viewport wins. Check boundaries and totals, especially after moving a markup or replacing a sheet.
-
-### Local projects
-
-Add saved PDFs, link a new revision as a separate file, search by sheet or text, and compare a revision with its predecessor. The SQLite catalog contains local paths and extracted text, **not PDF backups**. Protect the catalog like the drawings. Reindex changed files. Password-protected PDFs are not indexed.
-
-## Basic use
-
-1. Open a PDF.
-2. Pick a tool in the toolbar or in the **Tool Chest** panel.
-3. Click or drag on the page.
-4. The tool returns to **Select** after each markup. Click the pin icon (**Keep tool**) to stay in the tool.
-5. To change a markup, click it. Drag it to move it. Drag the square handle to resize it.
-6. Right-click a markup to copy it, delete it, set its status, or reply to it.
-7. Press **Ctrl+S** to save.
-
-Press **Ctrl+Z** to undo and **Ctrl+Y** to redo. OpenRevu keeps the last 30 steps.
-
-| Key | Tool | Key | Tool |
-|---|---|---|---|
-| V | Select | T | Text |
-| H | Pan | O | Callout |
-| R | Rectangle | N | Note |
-| E | Ellipse | I | Highlight |
-| L | Line | S | Stamp |
-| A | Arrow | M | Length |
-| Y | Polyline | K | Count |
-| C | Cloud | F | Room fill |
-| P | Pen | | |
-
-The **Insert** group has **Image**, **Snapshot** (copies a region to the clipboard as a picture),
-**Copy text** (copies the text under a region), and **Link**.
-Click a link with **Select** or **Pan** to follow it. Page links and web links are followed.
-Links to files and programs are never opened.
-
-### Measure a drawing
-
-1. Pick **Calibrate** (the ruler icon in the **Measure** group). Drag across a dimension that you know.
-2. Enter the real length and the unit.
-3. Pick **Length**, **Area**, or another measure tool.
-4. For a polyline or a polygon, click each point. Double-click to finish.
-5. Open **Measurement summary** to see the totals.
-
-You can also set the scale as a ratio. Use the menu **Measure > Set scale by ratio**, or the **Measurements** panel.
-The status bar always shows the scale of the current page.
-
-To measure a room, pick **Fill** and click inside the room. OpenRevu finds the walls.
-It removes columns and other solid objects from the area.
-The walls must form a closed shape. If there is a gap, OpenRevu shows an error.
-
-![Markups, bookmarks, and the page list](docs/bookmarks-and-page2.png)
-
-![Measurement summary](docs/measurement-summary.png)
-
-## Features
-
-### View
-
-- Start page with recent files
-- Tabs for many documents
-- Continuous scroll, zoom, and fit to width
-- Page thumbnails and bookmarks
-- Text search with highlighted results
-- Password-protected files
-- Printing
-
-### Markup
-
-- Rectangle, ellipse, line, arrow, polyline, and revision cloud
-- Freehand pen
-- Highlight, underline, strikeout, and squiggly underline
-- Text box, callout, and note
-- Stamps with name and date, and image stamps
-- Visual signature
-- Redaction marks
-- Pictures (**Image** tool)
-- Links to a page or a web address (**Link** tool)
-
-A markup is a standard PDF annotation. Other PDF viewers can show it.
-OpenRevu stores its own data (measurement values, scales, and review status) in custom keys.
-Other viewers ignore these keys.
-
-### Edit
-
-- Select, move, resize, and delete a markup
-- Copy, paste, and duplicate (shapes, lines, pens, and text boxes)
-- Right-click menu
-- Change color, fill, width, opacity, subject, and comment in the **Properties** panel
-- Undo and redo
-
-### Peer review (beta)
-
-1. Open identical, saved copies of a PDF on two computers. Use a trusted LAN or VPN; no relay or account is required.
-2. Choose **File → Peer review**. The host picks their reachable IPv4 address, starts hosting, then copies the invitation. Share it privately. The temporary TCP port must be reachable from the other device.
-3. On the second computer choose **Join**, paste the invitation, and click Join. Wait for **Review live**. Hide the dialog to draw; the status bar button reopens it.
-4. New shapes, clouds, ink, notes and text boxes sync, including edits, deletion, comments, author, replies and statuses. Existing annotations, measurements, groups, custom fields, stamps, spaces, highlights and document changes are not shared. Keep the review tab active and avoid changing the underlying pages. Save each copy separately.
-5. During network loss keep both sessions open. The guest can **Reconnect** to merge offline changes. Concurrent edits to the same markup resolve as a whole by version counter, then host on ties; use Undo promptly to restore a replaced version. A full session (2,000 records including deletions, or about 800 KB) requires starting over with one agreed saved copy. Disconnect before closing to invalidate the invitation.
-
-Transport uses ephemeral X25519, pairing-code authentication and ChaCha20-Poly1305. Anyone with the invitation can act as a peer until hosting stops. This protocol has not had an independent security audit. The PDF itself is not transmitted. Protect the invitation and your local copies.
-
-### Review
-
-- Set a status: Accepted, Rejected, Cancelled, Completed, or Reviewed
-- Add replies to a markup
-- Sort and filter the **Markups List**
-- Add your own columns to the list (text, number, or choice). Edit the values in the **Properties** panel.
-  Right-click the list header to add or remove a column.
-- Export the list to a CSV file
-- Make a **Markup Summary**: a PDF report with a picture, comment, replies, status, measurement,
-  and custom values for each markup (**File > Export Markup Summary**)
-
-### Measure
-
-- Scale by calibration or by ratio
-- A separate scale for each page
-- A separate scale for one area of a page (a viewport)
-- Length, polyline length, perimeter, and area
-- Area with cut-outs, rectangle area, and ellipse area
-- Room area with the **Fill** tool
-- Volume (area multiplied by depth)
-- Diameter and angle
-- Counts, grouped by name
-- Resize a measurement. OpenRevu measures it again. Cut-outs scale with their area.
-- Lengths in feet and inches, for example `12' 6 1/2"` (**Measure > Show feet and inches**)
-- Measurement summary and CSV export
-
-### Tool Chest
-
-Right-click a shape or measurement and select **Add to Tool Chest**. Place it later from **My Tools**. Measurement presets use the destination scale, retain compatible custom fields and preserve physical volume depth. Presets are stored in a local JSON file.
-
-### Sheets
-
-The **Sheets** panel keeps a record for each page: sheet number, title, discipline, and revision history.
-The record is stored in the PDF, on the page. It stays with the page when you move, delete, or save pages.
-
-- **Detect** finds the sheet numbers and titles from the text size. You can edit every value in the table.
-- **Revision** adds a revision (name, date, description) to the selected sheets.
-- **Index** inserts a sheet index page with a link to each sheet.
-- **Slip** replaces sheets with a new version of the drawings. OpenRevu pairs the sheets by sheet number
-  (or by page position). The markups, links, bookmarks, scales, and revision history stay with the new sheet.
-  Sheets that are only in the new file are added at the end.
-- Make a bookmark for each sheet, and a link from each sheet reference (for example "see A-102") to its page.
-
-![The Sheets panel](docs/sheets-panel.png)
-
-The command `openrevu-cli sheets` makes the bookmarks and links in a batch.
-
-### Pages
-
-- Insert a blank page, a PDF, or an image
-- Delete, rotate, move, and crop pages
-- Extract pages, split a document, and merge documents
-- Set page labels
-
-### Document
-
-- Header and footer. You can use `{page}`, `{pages}`, and `{date}`.
-- Text watermark and image watermark
-- Bates numbers
-- Flatten (put markups into the page)
-- Permanent redaction of text, images, and line art
-- OCR text layer
-- Document properties
-- Form fields: create, list, and fill
-- Show and hide layers
-- Comparison of two versions of a drawing set (see below)
-- PDF/A export (see below)
-- File size optimization
-- AES-256 encryption
-
-### Compare two versions
-
-**Document > Compare with another PDF** pairs the sheets by sheet number, or by page position.
-It reports each sheet as changed, unchanged, added, or removed. For a changed sheet it shows:
-
-- the share of the drawing that changed. A difference of one pixel is ignored.
-- the words that were added and removed.
-
-Choose automatic translation alignment, manual offsets in points, clouds only or a plain overlay. Check the reported shifts and editable revision clouds; this does not correct rotation or rescaling. Comparison, symbol matching and OCR run in cancellable worker processes.
-
-Comparison also makes an overlay PDF (red = only in the old version, blue = only in the new version)
-and a CSV report. The command `openrevu-cli compare` does the same.
-
-### PDF/A
-
-**File > Export as PDF/A** makes a PDF/A-1b, 2b, or 3b copy with Ghostscript. If veraPDF is installed,
-OpenRevu checks the copy and shows the result. OpenRevu never says that a file is PDF/A on its own.
-It reports only what veraPDF says. Markups are flattened into the pages.
-PDF/A-1 does not allow transparency. OpenRevu mixes semi-transparent markups with white. If a page
-still loses its selectable text, the report says so. Use level 2b in that case.
-
-### Tool Chest from Bluebeam
-
-**File > Import Bluebeam tool set (.btx)** adds the tools of a Bluebeam tool set to **My Tools**.
-OpenRevu reads shapes, lines, arrows, clouds, pens, text boxes, callouts, and notes.
-It lists the tools that it cannot read (for example stamps), with the reason.
-
-> The `.btx` format is not documented by Bluebeam. OpenRevu reads it from the description of the Bluebeam
-> community, and the tests use files built to match that description. It has not been checked against files
-> from every Bluebeam version. If an import fails on a real file, please open an issue.
-
-### Autosave and recovery
-
-OpenRevu saves a copy of each document that has unsaved changes every minute. If the program closes
-unexpectedly, it offers to restore these documents the next time you start it. A copy of a
-password-protected file is encrypted. OpenRevu removes the copy when you save or close the document.
-
-### Signatures
-
-- Sign a PDF with a PKCS#12 certificate
-- Check a signature against the trusted certificates that you supply
-
-Use the field `verdict_ok` to decide if a signature is good.
-It is true only when the signed data is unchanged, the signature is correct,
-the certificate is trusted, and nobody changed the file after signing.
-
-### Batch commands
-
-`openrevu-cli` has these commands:
-
-`merge`, `split`, `watermark`, `flatten`, `optimize`, `redact`, `ocr`, `encrypt`, `csv`, `summary`,
-`compare`, `numbering`, `footer`, `sheets`, `report`, `pdfa`, `run`
-
-Use `--in-password` when the input file has a password.
-
-### Scripts
-
-You can write your own automation in Python. The command `run` opens the input file, runs your script, and saves the result to the output file.
-The script gets a variable named `doc`.
-
-```
-openrevu-cli run input.pdf output.pdf add_counts.py
-```
-
-Example script `add_counts.py`:
-
-```python
-doc.add_count(0, (100, 200), group="Door")
-doc.watermark("DRAFT")
-```
-
-You can also import the library:
-
-```python
-from openrevu.core import Document
-
-doc = Document("input.pdf")
-doc.add_length(0, [(0, 0), (100, 0)])
-doc.save("output.pdf")
-```
-
-All coordinates are in points (1/72 inch). The origin is the top-left corner of the page as you see it.
-This is also true for rotated and cropped pages.
-
-## Known limits
-
-OpenRevu does not have these functions:
-
-- **Multi-user hosted sessions.** Direct peer review supports two computers, not Studio Sessions or shared cloud storage.
-- **A full Bluebeam tool-set import.** Only the `.btx` tool sets are read (see above), not `.bpx` or `.bax` files.
-- **Shared project hosting.** Project catalogs are local, not synchronized between users.
-
-OpenRevu has these limits:
-
-- Comparison works on rendered pixels and words. It does not understand the drawing. It is slow on very large sheets.
-- The **Fill** tool needs a closed boundary. A curved wall becomes many short straight segments.
-- A count marker has a fixed size. You cannot resize it.
-- Highlight, underline, strikeout and stamp markups cannot be copied or saved as tools. Measurements can be saved as tools but not copied via the clipboard.
-- Undo and redo retain up to 64 MiB of snapshot bytes per document in memory. Additional snapshots use private temporary files; large PDFs can still use significant disk space and transient memory. Protected documents retain encryption. Closing a tab releases the history.
-- Signature checks use only the certificates that you supply. OpenRevu does not use the system trust store.
-  It does not check for revoked certificates.
-- The packaged programs do not include Tesseract, Ghostscript, or veraPDF.
-- Nobody has done a usability study of the window, and nobody has used it by hand on macOS or Windows.
-
-## Contribute
-
-A person (or a computer-use agent) can test the window by hand with `docs/testing/MANUAL_TEST_PLAN.md`.
-The script `docs/testing/make_samples.py` makes the sample files that the plan uses.
-
-Run `pytest` before you send a change. Add a test for each fix or new function.
-To make the screenshots again, run `python docs/make_screenshots.py`.
-
-## Credits
-
-The icons come from [Lucide](https://lucide.dev) (ISC licence). The licence text is in `openrevu/icons_svg/LICENSE-lucide.txt`.
-
-## Licence
-
-OpenRevu uses the AGPL-3.0-or-later licence. The PyMuPDF library requires this licence.
+OpenRevu is an independent alternative to Bluebeam Revu and is not affiliated with Bluebeam, Inc. Licensed under [AGPL-3.0-or-later](LICENSE). [Third-party notices](THIRD_PARTY_NOTICES.md) · [Lucide icons](openrevu/icons_svg/LICENSE-lucide.txt)
