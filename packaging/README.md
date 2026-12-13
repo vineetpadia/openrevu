@@ -1,9 +1,17 @@
 # Desktop packages
 
 Build on each target OS using the release workflow's `pip install ".[fill]" pyinstaller`
-and `pyinstaller --noconfirm packaging/openrevu.spec`. The build requires cryptography;
-optional PDF signing needs pyHanko **at build time** (use `.[fill,sign]` locally if
-not installed by `.[fill]`). Run the built executable with `--selftest`.
+and `pyinstaller --noconfirm packaging/openrevu.spec`. The desktop build includes cryptography and pyHanko. Run the built executable with `--selftest`.
+
+## Windows Setup
+
+Extract the Windows release archive, then compile `packaging/windows.nsi` with NSIS 3. Example on Linux:
+
+```sh
+makensis -DVERSION=0.5.0 -DSOURCE=/absolute/path/to/OpenRevu packaging/windows.nsi
+```
+
+This creates a per-user Setup executable with a Start menu shortcut and uninstall entry in Windows Settings. Use either Setup or the ZIP installer, not both. The installer is unsigned unless separately signed before distribution.
 
 ## Supplementary downloads
 

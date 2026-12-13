@@ -23,7 +23,7 @@ Read the section "Known limits" before you use it for important work.
 
 Download the matching desktop package from the [latest release](https://github.com/vineetpadia/openrevu/releases/latest). You do not need Python. Don't download the source code ZIP to install the app.
 
-- **Windows:** Extract All from `*-Windows-Install.zip`, then double-click `Install.cmd` for a Start menu shortcut. Or run `OpenRevu.exe` directly inside the extracted OpenRevu folder.
+- **Windows:** Run `*-Windows-Setup.exe` for a Start menu shortcut and uninstall entry. For portable use, extract the Windows ZIP and run `OpenRevu.exe` inside the extracted OpenRevu folder.
 - **Linux:** Extract `*-Linux-Install.tar.gz` to a new folder. Run `sh Install.sh` there as your normal user. Or run `./OpenRevu/OpenRevu` from the extracted folder.
 - **macOS:** Extract `*-macOS-app.zip` and move OpenRevu.app into Applications. Check the CPU architecture in the release notes first.
 
