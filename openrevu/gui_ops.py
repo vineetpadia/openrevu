@@ -5,7 +5,7 @@ import pymupdf as fitz  # PyMuPDF
 from PyQt5 import QtCore, QtWidgets as W
 
 from .core import Scale
-from .pages import compare_pdfs
+from .compare_worker import run_compare
 
 ERRORS = (ValueError, IndexError, RuntimeError, PermissionError, OSError, KeyError)
 
@@ -195,10 +195,24 @@ class DocumentOps:
                 self.statusBar().showMessage(f"{n or 0} match(es) marked — apply with Document ▸ Apply redactions")
 
     def ocr(self):
-        if self._need_doc():
-            n = self._run(self.doc.ocr, structural=True)
-            if n is not None:
-                self.statusBar().showMessage(f"OCR added a text layer to {n} page(s)")
+        from .background import apply_text, recognize, run_job
+        if not self._need_doc():
+            return
+        doc = self.doc
+        revision = doc.revision
+        if not doc.ocr_available():
+            return W.QMessageBox.warning(self, 'OCR', 'Install Tesseract and add it to PATH to use OCR.')
+        try:
+            layers = run_job(self, 'Recognizing text', recognize, doc._dump(), doc._password)
+        except ERRORS as exc:
+            return W.QMessageBox.warning(self, 'OCR', str(exc))
+        if layers is None:
+            return
+        if self.doc is not doc or doc.revision != revision:
+            return W.QMessageBox.warning(self, 'OCR', 'The document changed. Please run OCR again.')
+        n = self._run(apply_text, doc, layers, structural=True)
+        if n is not None:
+            self.statusBar().showMessage(f"OCR added a text layer to {n} page(s)")
 
     def auto_bookmarks(self):
         if self._need_doc():
@@ -251,31 +265,44 @@ class DocumentOps:
         other, _ = W.QFileDialog.getOpenFileName(self, "Compare with (the new version)", "", "PDF (*.pdf)")
         if not other:
             return
-        mode, ok = W.QInputDialog.getItem(self, "Compare", "Pair the pages:", ["By sheet number", "By page position"], 0, False)
+        self.compare_saved(self.doc.path, other, getattr(self.doc, '_password', None))
+
+    def compare_saved(self, old, other, old_password=None):
+        modes = [f'{pair} · {style}' for pair in ('By sheet number', 'By page position')
+                 for style in ('Auto-align + clouds', 'Manual shift + clouds…', 'Clouds only', 'Plain overlay')]
+        mode, ok = W.QInputDialog.getItem(self, 'Compare', 'Pairing and overlay:', modes, 0, False)
         if not ok:
             return
+        align = 'Auto-align' in mode
+        if 'Manual shift' in mode:
+            fields = self._form_dialog('Shift new pages (points)', [('Right', '0'), ('Down', '0')])
+            if not fields:
+                return
+            try:
+                align = float(fields['Right']), float(fields['Down'])
+            except ValueError:
+                return W.QMessageBox.warning(self, 'Compare', 'Enter numeric offsets in points.')
         out, _ = W.QFileDialog.getSaveFileName(self, "Save the overlay as", "comparison.pdf", "PDF (*.pdf)")
         if not out:
             return
-        from .compare import compare_documents
         new_pw = None
         while True:
-            W.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
             try:
-                res = compare_documents(self.doc.path, other, out, match="sheet" if mode.startswith("By sheet") else "page",
-                                        old_password=getattr(self.doc, "_password", None), new_password=new_pw)
+                res = run_compare(self, old, other, out, match='sheet' if mode.startswith('By sheet') else 'page',
+                                  align=align, clouds='Plain' not in mode,
+                                  old_password=old_password, new_password=new_pw)
+                if res is None:
+                    return
                 break
-            except PermissionError:               # the new file has a password: ask for it
-                W.QApplication.restoreOverrideCursor()
+            except PermissionError as e:
+                if 'password' not in str(e):
+                    return W.QMessageBox.warning(self, 'Compare', str(e))
                 new_pw, ok = W.QInputDialog.getText(self, "Password", "Password for the new version:", W.QLineEdit.Password)
                 if not ok:
                     return
                 continue
             except ERRORS as e:
-                W.QApplication.restoreOverrideCursor()
                 return W.QMessageBox.warning(self, "Compare", str(e))
-            finally:
-                W.QApplication.restoreOverrideCursor()
         self.build_compare_dialog(res, out).exec_()
 
     def build_compare_dialog(self, results, overlay_path):
@@ -285,14 +312,16 @@ class DocumentOps:
         dlg.resize(780, 420)
         lay = W.QVBoxLayout(dlg)
         lay.addWidget(W.QLabel(f"<b>{summarize(results)}</b><br>Red = only in the old version. Blue = only in the new version."))
-        t = W.QTableWidget(len(results), 5, editTriggers=W.QAbstractItemView.NoEditTriggers)
-        t.setHorizontalHeaderLabels(["Sheet", "Status", "Drawing changed", "Words +/-", "Text changes"])
+        t = W.QTableWidget(len(results), 7, editTriggers=W.QAbstractItemView.NoEditTriggers)
+        t.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+        t.setHorizontalHeaderLabels(['Sheet', 'Status', 'Changed', 'Words +/-', 'Regions', 'Shift (pt)', 'Text changes'])
         t.horizontalHeader().setStretchLastSection(True)
         t.verticalHeader().hide()
         for r, c in enumerate(results):
             vals = [c.number, c.status + (" (page size differs)" if c.size_changed else ""),
                     f"{c.changed_fraction:.1%}" if c.status == "changed" else "",
-                    f"+{c.words_added} / -{c.words_removed}" if c.status == "changed" else "", " | ".join(c.text_changes)]
+                    f"+{c.words_added} / -{c.words_removed}" if c.status == "changed" else "",
+                    str(len(c.regions)), ', '.join(f'{d:g}' for d in c.offset), ' | '.join(c.text_changes)]
             for k, v in enumerate(vals):
                 t.setItem(r, k, W.QTableWidgetItem(v))
         lay.addWidget(t)
@@ -305,9 +334,22 @@ class DocumentOps:
         def save_csv():
             p, _ = W.QFileDialog.getSaveFileName(self, "Save report", "comparison.csv", "CSV (*.csv)")
             if p:
-                write_csv(results, p)
+                try:
+                    write_csv(results, p)
+                except OSError as e:
+                    W.QMessageBox.warning(dlg, 'Compare', str(e))
 
-        b1.clicked.connect(lambda: (self.open(overlay_path), dlg.accept()))
+        def open_overlay():
+            page = t.currentRow()
+            self.open(overlay_path)
+            if page >= 0 and self.doc and self.doc.path == overlay_path:
+                cv = self.cv
+                QtCore.QTimer.singleShot(0, lambda: cv.goto_page(page))
+            dlg.accept()
+
+        t.setToolTip('Double-click to open this sheet in the overlay.')
+        t.cellDoubleClicked.connect(open_overlay)
+        b1.clicked.connect(open_overlay)
         b2.clicked.connect(save_csv)
         b3.clicked.connect(dlg.accept)
         dlg.results_table = t
@@ -409,17 +451,36 @@ class DocumentOps:
             sc = Scale.from_ratio(float(v["Paper inches"]), float(v["Real length"]), v["Unit"])
         except ValueError as e:
             return W.QMessageBox.warning(self, "OpenRevu", str(e) or "Invalid numbers")
-        if scope == "All pages":
-            self.doc.set_scale(sc, reset_pages=True)
-        else:
-            self.doc.set_scale(sc, page=self.cv.current_page())
-        self.statusBar().showMessage("Scale set")
+        from .scale_prompt import scale_choice
+        all_pages = scope == 'All pages'
+        page = self.cv.current_page()
+        choice = scale_choice(self, self.doc, None if all_pages else [page])
+        if choice is not None:
+            self._run(self.doc.set_scale, sc, reset_pages=all_pages, page=None if all_pages else page,
+                      recalculate=choice, msg='Scale set')
+
+    def remove_viewport(self):
+        if not self._need_doc():
+            return
+        from .scale_prompt import scale_choice
+        page = self.cv.current_page()
+        options = {f'{i+1}: ({r.x0:.0f}, {r.y0:.0f})–({r.x1:.0f}, {r.y1:.0f}) · 1 inch = {s.unit_per_pt*72:g} {s.unit}': i
+                   for i, (p, r, s) in enumerate(self.doc.viewports) if p == page}
+        if not options:
+            return self.statusBar().showMessage('No viewports on this page.')
+        name, ok = W.QInputDialog.getItem(self, 'Remove viewport', 'Viewport on this page:', list(options), 0, False)
+        if ok:
+            choice = scale_choice(self, self.doc, [page])
+            if choice is not None:
+                self._run(self.doc.remove_viewport, options[name], recalculate=choice, msg='Viewport removed')
 
     def show_scales(self):
         if self._need_doc():
             d = self.doc
             lines = [f"Default: 1 pt = {d.default_scale.unit_per_pt:.6g} {d.default_scale.unit}"]
             lines += [f"Page {p + 1}: 1 pt = {s.unit_per_pt:.6g} {s.unit}" for p, s in sorted(d.page_scales.items())]
+            lines += [f'Page {p + 1} viewport ({r.x0:.0f}, {r.y0:.0f})–({r.x1:.0f}, {r.y1:.0f}): '
+                      f'1 pt = {s.unit_per_pt:.6g} {s.unit}' for p, r, s in d.viewports]
             W.QMessageBox.information(self, "Scales", "\n".join(lines))
 
     def show_summary(self):

@@ -1,26 +1,41 @@
 import functools
+from contextlib import contextmanager
+
+
+@contextmanager
+def undo_step(doc, *, merge=False):
+    """Commit history only on success. Nested edits share the outer rollback point."""
+    if doc._depth:
+        yield
+        return
+    snapshot = doc._history_snapshot()
+    doc._prior_scales = None
+    doc._depth += 1
+    try:
+        yield
+    except Exception:
+        # No eviction or redo disposal until commit: even a failed operation
+        # at the cap must leave the old history (including spill files) intact.
+        try:
+            doc._reopen(snapshot)
+        finally:
+            doc._discard(snapshot)
+        raise
+    else:
+        if merge:
+            # The preceding scale change already owns the undo checkpoint.
+            doc._discard(snapshot)
+            doc.revision += 1
+        else:
+            doc._record(snapshot)
+    finally:
+        doc._depth -= 1
 
 
 def mutates(fn):
     """Checkpoint for undo before a top-level mutating Document method."""
     @functools.wraps(fn)
     def wrapper(self, *a, **kw):
-        outer = self._depth == 0
-        if outer:
-            saved = (list(self._undo), self._redo, self.modified)
-            self.checkpoint()
-            snapshot = self._undo[-1]          # the state before this operation. Nested calls may push more snapshots.
-        self._depth += 1
-        try:
+        with undo_step(self):
             return fn(self, *a, **kw)
-        except Exception:
-            if outer:
-                # A failed operation may have changed the document before it failed (a page, an object count, or just
-                # a value inside an object). Going back to the snapshot taken before it started is cheap and always
-                # correct. Markup objects fetched earlier are stale after this: fetch them again.
-                self._reopen(snapshot)
-                self._undo[:], self._redo, self.modified = saved[0], saved[1], saved[2]
-            raise
-        finally:
-            self._depth -= 1
     return wrapper

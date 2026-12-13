@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import os
 
+from .measurement_tools import describe, place_measurement
+
 DEFAULT_PATH = os.path.join(os.path.expanduser("~"), ".config", "openrevu", "toolchest.json")
 
 
@@ -15,8 +17,17 @@ class ToolChest:
             with open(path) as f:
                 self.items = json.load(f)
 
+    @staticmethod
+    def can_add(markup) -> bool:
+        """Chest eligibility is deliberately independent of clipboard eligibility."""
+        try:
+            describe(markup)
+        except (ValueError, TypeError, OverflowError):
+            return False
+        return True
+
     def add(self, name: str, markup) -> None:
-        self.items[name] = markup.to_dict()
+        self.items[name] = describe(markup)
         self.save()
 
     def remove(self, name: str) -> None:
@@ -26,6 +37,8 @@ class ToolChest:
     def place(self, doc, name: str, pno: int, at) -> object:
         """Place the saved markup so that its top-left lands on `at`."""
         d = self.items[name]
+        if "measurement" in d:
+            return place_measurement(doc, pno, at, d)
         x0, y0 = d["rect"][0], d["rect"][1]
         return doc.add_from_dict(pno, d, offset=(at[0] - x0, at[1] - y0))
 

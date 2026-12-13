@@ -89,8 +89,10 @@ def markup_summary_pdf(doc, path: str, include_images: bool = True, statuses=Non
             info.append(("", m.comment))
         for a, t in m.replies():
             info.append(("i", f"Reply from {a}: {t}"))
+        from .takeoff_model import values
+        fields = values(m) if doc.columns else {}
         for col in doc.columns:
-            v = m.custom().get(col["name"])
+            v = fields.get(col["name"])
             if v is not None:
                 info.append(("", f"{col['name']}: {v:g}" if isinstance(v, float) else f"{col['name']}: {v}"))
         lines = [(style, ln) for style, t in info for ln in _wrap(t, text_w, 9, style)]

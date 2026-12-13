@@ -21,13 +21,17 @@ Read the section "Known limits" before you use it for important work.
 
 ### Packaged program (no Python needed)
 
-Download the file for your system from the [Releases](https://github.com/vineetpadia/openrevu/releases) page.
-Unpack it and start `OpenRevu`. The macOS and Windows programs are not code-signed,
-so the system can show a warning the first time.
+Download the matching desktop package from the [latest release](https://github.com/vineetpadia/openrevu/releases/latest). You do not need Python. Don't download the source code ZIP to install the app.
+
+- **Windows:** Extract All from `*-Windows-Install.zip`, then double-click `Install.cmd` for a Start menu shortcut. Or run `OpenRevu.exe` directly inside the extracted OpenRevu folder.
+- **Linux:** Extract `*-Linux-Install.tar.gz` to a new folder. Run `sh Install.sh` there as your normal user. Or run `./OpenRevu/OpenRevu` from the extracted folder.
+- **macOS:** Extract `*-macOS-app.zip` and move OpenRevu.app into Applications. Check the CPU architecture in the release notes first.
+
+Keep the whole extracted folder for portable builds. Windows and macOS builds are unsigned and may be blocked by system policy. See [desktop package details](packaging/README.md) for requirements and removal.
 
 ### From source
 
-You need Python 3.9 or later.
+Use Python 3.12 (minimum 3.10).
 
 ```
 pip install -e .[test]
@@ -93,6 +97,32 @@ The window follows the Revu workflow.
 | **Status bar** | Shows the scale of the page, the page number, and the zoom. |
 
 Point to an icon to see its name and shortcut.
+
+## Drawing and takeoff shortcuts
+
+The main toolbar stays focused on drawing. These tools appear in menus or when you select a markup:
+
+| Task | How |
+|---|---|
+| Snap to the drawing | **F8** toggles vector endpoints and line intersections for the active canvas. Hold **Alt** to bypass snapping; **Shift** constrains segments to 45° increments. Scanned pixels are not vectors. |
+| Edit a selection | **Ctrl/Shift-click** to add or remove items, or drag from empty space with Shift held. **Ctrl+A** selects the current page. Nudge with arrows (Shift for a larger step). |
+| Group or align | **Ctrl+G** groups on the page; **Ctrl+Shift+G** ungroups. Right-click a selection for alignment and distribution. Properties refer to the primary markup. |
+| Reshape | Select a line or polygon and drag a vertex. Alt-click a segment to insert a vertex or a handle to remove one where supported. |
+| Compare views | **F6** pins the current PDF on the right. Switch tabs on the left. Pan and zoom together, or uncheck **Sync** for independent views. F6 closes the reference and restores side panels. |
+| Count repeated symbols | **Measure → Find and count symbols**. Box one symbol, choose pages and sensitivity, review candidates and apply the checked counts in one undo step. Use symbols of the same size and orientation. |
+| Estimate quantities | **Measure → Takeoff & estimates**, also available from the Measurements panel. |
+| Organize projects | **File → Projects & revisions** opens or creates a local `.orproj` catalog. |
+
+### Takeoff & estimates
+
+- **Formula columns**: Add a numeric column such as `Unit price` from the Markups List header. Use `Value * [Unit price] * 1.1` for price with 10% waste. Missing inputs show `#ERR`. Formulas are read-only in Properties and included in exports.
+- **Assemblies**: Give a measured subject material and labor rates per unit. Matching rates stack when subject, measurement kind and unit all match. These are simple cost assemblies, not bills of materials. Formula columns do not change assembly rates.
+- **Spaces & legends**: Draw a named rectangular space. The smallest space containing the center of a markup wins. Draw a page or document legend to show quantities and costs. Legends refresh on edits and save. Use **Export CSV** for itemized estimates.
+- **Calibration**: When changing a scale with existing measurements, choose Recalculate, Keep values or Cancel. Recalculation updates affected quantities and labels in one undo step. Keeping values can mix calibrations. A measurement uses one scale at the mean of its vertices, not multiple partial scales. The most recently added matching viewport wins. Check boundaries and totals, especially after moving a markup or replacing a sheet.
+
+### Local projects
+
+Add saved PDFs, link a new revision as a separate file, search by sheet or text, and compare a revision with its predecessor. The SQLite catalog contains local paths and extracted text, **not PDF backups**. Protect the catalog like the drawings. Reindex changed files. Password-protected PDFs are not indexed.
 
 ## Basic use
 
@@ -178,6 +208,16 @@ Other viewers ignore these keys.
 - Change color, fill, width, opacity, subject, and comment in the **Properties** panel
 - Undo and redo
 
+### Peer review (beta)
+
+1. Open identical, saved copies of a PDF on two computers. Use a trusted LAN or VPN; no relay or account is required.
+2. Choose **File → Peer review**. The host picks their reachable IPv4 address, starts hosting, then copies the invitation. Share it privately. The temporary TCP port must be reachable from the other device.
+3. On the second computer choose **Join**, paste the invitation, and click Join. Wait for **Review live**. Hide the dialog to draw; the status bar button reopens it.
+4. New shapes, clouds, ink, notes and text boxes sync, including edits, deletion, comments, author, replies and statuses. Existing annotations, measurements, groups, custom fields, stamps, spaces, highlights and document changes are not shared. Keep the review tab active and avoid changing the underlying pages. Save each copy separately.
+5. During network loss keep both sessions open. The guest can **Reconnect** to merge offline changes. Concurrent edits to the same markup resolve as a whole by version counter, then host on ties; use Undo promptly to restore a replaced version. A full session (2,000 records including deletions, or about 800 KB) requires starting over with one agreed saved copy. Disconnect before closing to invalidate the invitation.
+
+Transport uses ephemeral X25519, pairing-code authentication and ChaCha20-Poly1305. Anyone with the invitation can act as a peer until hosting stops. This protocol has not had an independent security audit. The PDF itself is not transmitted. Protect the invitation and your local copies.
+
 ### Review
 
 - Set a status: Accepted, Rejected, Cancelled, Completed, or Reviewed
@@ -206,7 +246,7 @@ Other viewers ignore these keys.
 
 ### Tool Chest
 
-Save a markup as a preset. Place the preset on any page later. OpenRevu stores presets in a JSON file.
+Right-click a shape or measurement and select **Add to Tool Chest**. Place it later from **My Tools**. Measurement presets use the destination scale, retain compatible custom fields and preserve physical volume depth. Presets are stored in a local JSON file.
 
 ### Sheets
 
@@ -256,7 +296,9 @@ It reports each sheet as changed, unchanged, added, or removed. For a changed sh
 - the share of the drawing that changed. A difference of one pixel is ignored.
 - the words that were added and removed.
 
-It also makes an overlay PDF (red = only in the old version, blue = only in the new version)
+Choose automatic translation alignment, manual offsets in points, clouds only or a plain overlay. Check the reported shifts and editable revision clouds; this does not correct rotation or rescaling. Comparison, symbol matching and OCR run in cancellable worker processes.
+
+Comparison also makes an overlay PDF (red = only in the old version, blue = only in the new version)
 and a CSV report. The command `openrevu-cli compare` does the same.
 
 ### PDF/A
@@ -334,20 +376,17 @@ This is also true for rotated and cropped pages.
 
 OpenRevu does not have these functions:
 
-- **Real-time collaboration.** Studio Sessions and Projects need a server. OpenRevu works on local files.
-  To share a review, send the PDF. Use the status, the replies, the Markup Summary, and the CSV export.
+- **Multi-user hosted sessions.** Direct peer review supports two computers, not Studio Sessions or shared cloud storage.
 - **A full Bluebeam tool-set import.** Only the `.btx` tool sets are read (see above), not `.bpx` or `.bax` files.
-- **Revision tracking across files.** The Sheets panel stores the revision history in the PDF.
-  There is no database that spans many files.
+- **Shared project hosting.** Project catalogs are local, not synchronized between users.
 
 OpenRevu has these limits:
 
 - Comparison works on rendered pixels and words. It does not understand the drawing. It is slow on very large sheets.
 - The **Fill** tool needs a closed boundary. A curved wall becomes many short straight segments.
 - A count marker has a fixed size. You cannot resize it.
-- Highlight, underline, and strikeout markups, stamps, and measurements cannot be copied or saved as tools.
-- OpenRevu keeps the undo history in memory. The history of a password-protected file is encrypted.
-  When you close a tab, the history is lost.
+- Highlight, underline, strikeout and stamp markups cannot be copied or saved as tools. Measurements can be saved as tools but not copied via the clipboard.
+- Undo and redo retain up to 64 MiB of snapshot bytes per document in memory. Additional snapshots use private temporary files; large PDFs can still use significant disk space and transient memory. Protected documents retain encryption. Closing a tab releases the history.
 - Signature checks use only the certificates that you supply. OpenRevu does not use the system trust store.
   It does not check for revoked certificates.
 - The packaged programs do not include Tesseract, Ghostscript, or veraPDF.

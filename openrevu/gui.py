@@ -14,7 +14,11 @@ from .canvas import Canvas
 from .core import STATUSES, Document
 from .gui_ops import ERRORS, DocumentOps, parse_pages  # noqa: F401  (parse_pages re-exported)
 from .icons import tool_icon
-from . import recovery
+from . import recovery, takeoff
+from .reference import toggle_reference
+from .projects import open_project
+from .peer_ui import open_review
+from .visual_search import start_search
 from .toolchest import ToolChest
 
 # tool groups shown as drop-down buttons (each remembers the last tool you used)
@@ -200,6 +204,7 @@ class Main(DocumentOps, W.QMainWindow):
             self.restoreGeometry(g)
             self.restoreState(s)
         self._sync_central()
+        self.act_snap.setEnabled(False)
         self.statusBar().showMessage("Open a PDF to begin (Ctrl+O)")
         self._autosave_rev: dict = {}           # document id -> the revision that was last written
         self.autosave_timer = QtCore.QTimer(self)
@@ -293,6 +298,9 @@ class Main(DocumentOps, W.QMainWindow):
 
     def _run(self, fn, *a, structural=False, msg=None, **kw):
         """Run a document operation. Show errors in a dialog and refresh the window."""
+        if structural and getattr(self, 'peer_dialog', None) and self.peer_dialog.cv is self.cv:
+            W.QMessageBox.information(self, 'Peer review', 'Disconnect the review before changing the page layout.')
+            return None
         gen = self.cv.doc.generation
         try:
             r = fn(*a, **kw)
@@ -502,6 +510,10 @@ class Main(DocumentOps, W.QMainWindow):
         self.meas_table.horizontalHeader().setStretchLastSection(True)
         self.meas_table.verticalHeader().hide()
         ml.addWidget(self.meas_table)
+        b = W.QPushButton('Takeoff && estimates…')
+        b.setToolTip('Formulas, assemblies, spaces and legends')
+        b.clicked.connect(lambda: takeoff.open_workspace(self))
+        ml.addWidget(b)
         b = W.QPushButton("Export summary (CSV)…")
         b.clicked.connect(lambda: self._export("summary"))
         ml.addWidget(b)
@@ -572,6 +584,8 @@ class Main(DocumentOps, W.QMainWindow):
         mb = self.menuBar()
         f = mb.addMenu("&File")
         self._act(f, "Open…", self.open_dialog, "Ctrl+O", tool_icon("open"))
+        self._act(f, "Projects && revisions…", lambda: open_project(self))
+        self._act(f, 'Peer review…', lambda: open_review(self))
         self._act(f, "New from images…", self.new_from_images)
         self._act(f, "Save", self.save, "Ctrl+S", tool_icon("save"))
         self._act(f, "Save As…", self.save_as, "Ctrl+Shift+S")
@@ -601,7 +615,14 @@ class Main(DocumentOps, W.QMainWindow):
         self._act(e, "Find…", lambda: (self.show_panel("Search"), self.search_edit.setFocus()), "Ctrl+F", tool_icon("search"))
         self._act(e, "Next result", self.next_hit, "F3")
 
+        self._act(e, "Find and count symbols…", lambda: start_search(self))
+
         v = mb.addMenu("&View")
+        self._act(v, "Toggle split view (pin current drawing)", lambda: toggle_reference(self), "F6")
+        self.act_snap = self._act(v, "Snap to drawing (F8)", lambda: self.cv and self.cv.set_snap_enabled(self.act_snap.isChecked()))
+        self.act_snap.setCheckable(True)
+        self.act_snap.setToolTip('Hold Alt to bypass snapping. Shift constrains angles to 45° increments.')
+        v.addSeparator()
         self._act(v, "Zoom in", lambda: self.cv and self.cv.set_zoom(self.cv.zoom * 1.25), "Ctrl+=", tool_icon("zoom-in"))
         self._act(v, "Zoom out", lambda: self.cv and self.cv.set_zoom(self.cv.zoom / 1.25), "Ctrl+-", tool_icon("zoom-out"))
         self._act(v, "Fit width", lambda: self.cv and self.cv.fit_width(), "Ctrl+0", tool_icon("fit-width"))
@@ -642,7 +663,11 @@ class Main(DocumentOps, W.QMainWindow):
         self.act_arch = self._act(m, "Show feet and inches (12' 6 1/2\")", self.toggle_arch_units)
         self.act_arch.setCheckable(True)
         self._act(m, "Show scales", self.show_scales)
+        self._act(m, 'Remove viewport…', self.remove_viewport)
         self._act(m, "Measurement summary…", self.show_summary)
+        m.addSeparator()
+        self._act(m, "Takeoff && estimates…", lambda: takeoff.open_workspace(self))
+        self._act(m, "Find and count symbols…", lambda: start_search(self))
 
         s = mb.addMenu("&Sign")
         self._act(s, "Place visual signature", lambda: self.set_tool("Signature"))
@@ -898,6 +923,7 @@ class Main(DocumentOps, W.QMainWindow):
         cv = Canvas(d)
         d.recovery_id = recovery.new_id()
         cv.status.connect(self.statusBar().showMessage)
+        cv.snap_changed.connect(self.act_snap.setChecked)
         cv.changed.connect(self._after_change)
         cv.selection_changed.connect(self._load_props)
         cv.page_changed.connect(lambda _i: self._update_status_widgets())
@@ -933,8 +959,14 @@ class Main(DocumentOps, W.QMainWindow):
                 return
             if r == W.QMessageBox.Save and not self._save(cv.doc):
                 return
+        if getattr(self, 'peer_dialog', None) and self.peer_dialog.cv is cv:
+            self.peer_dialog.stop('Review tab closed.')
+            self.peer_dialog.hide()
         recovery.remove(cv.doc.recovery_id)       # saved or discarded on purpose: no snapshot is needed
         self._autosave_rev.pop(cv.doc.recovery_id, None)
+        if getattr(self, 'reference', None) and self.reference.source is cv:
+            self.reference.close()
+        cv.doc.clear_history()
         self.tabs.removeTab(i)
         cv.deleteLater()
         self._sync_central()
@@ -1123,6 +1155,9 @@ class Main(DocumentOps, W.QMainWindow):
         self.refresh_all()
 
     def _after_change(self):
+        takeoff.refresh(self)
+        if getattr(self, 'reference', None):
+            self.reference.refresh()
         if self.doc:
             self.act_arch.setChecked(self.doc.unit_style == "feet-inches")  # undo and redo can change the style
         self.refresh_sheets()
@@ -1143,6 +1178,8 @@ class Main(DocumentOps, W.QMainWindow):
         return ("*" if d.modified else "") + name
 
     def refresh_all(self):
+        self.act_snap.setChecked(bool(self.cv and self.cv.snap_enabled))
+        self.act_snap.setEnabled(bool(self.cv))
         self.refresh_markups()
         self.refresh_thumbs()
         self.refresh_toc()
@@ -1162,19 +1199,26 @@ class Main(DocumentOps, W.QMainWindow):
         self.meas_table.setRowCount(0)
         d = self.doc
         cols = d.columns if d else []
-        t.setColumnCount(7 + len(cols))
-        t.setHorizontalHeaderLabels(["Page", "Subject", "Type", "Author", "Status", "Comment", "Value"] + [c["name"] for c in cols])
+        markups = list(d.markups()) if d else []
+        spaces = takeoff.spaces(d, markups) if d else {}
+        headers = ["Page", "Subject", "Type", "Author", "Status", "Comment", "Value"] + [c["name"] for c in cols]
+        if spaces:
+            headers.append('Space')
+        t.setColumnCount(len(headers))
+        t.setHorizontalHeaderLabels(headers)
         if d:
             q, st = self.mk_filter.text().lower(), self.mk_status.currentIndex()
-            for m in d.markups():
+            for m in markups:
                 status = m.status
                 if st and STATUSES[st - 1] != status:
                     continue
                 r = m.measurement()
                 val = d.fmt(*r) if r else ""
-                cv = m.custom()
+                cv = takeoff.values(m)
                 row = [str(m.page_no + 1), m.subject, m.kind, m.author, status, m.comment, val] \
                     + [custom_text(cv.get(c["name"])) for c in cols]
+                if spaces:
+                    row.append(takeoff.space_for(m, spaces))
                 if q and q not in " ".join(row).lower():
                     continue
                 i = t.rowCount()
@@ -1187,7 +1231,7 @@ class Main(DocumentOps, W.QMainWindow):
                         it.setData(QtCore.Qt.DisplayRole, int(txt))
                     t.setItem(i, c, it)
                 self._rows.append(m)
-            for k, ((subj, kind, unit), (n, tot)) in enumerate(sorted(d.takeoff_by_subject().items())):
+            for k, ((subj, kind, unit), (n, tot)) in enumerate(sorted(d.takeoff_by_subject(markups).items())):
                 self.meas_table.insertRow(k)
                 for c, v in enumerate((subj, str(n), d.fmt(kind, tot, unit).split(" ")[0], {"area": f"{unit}²", "volume": f"{unit}³"}.get(kind, unit))):
                     self.meas_table.setItem(k, c, W.QTableWidgetItem(v))
@@ -1198,7 +1242,7 @@ class Main(DocumentOps, W.QMainWindow):
             self._mk_widths_set = True
         self._rebuild_custom_fields()
         if d:
-            lines = [f"{k.title()}: {d.fmt(k, v, u)}" for (k, u), v in sorted(d.takeoff().items())]
+            lines = [f"{k.title()}: {d.fmt(k, v, u)}" for (k, u), v in sorted(d.takeoff(markups).items())]
             self.totals.setText("Totals — " + ("; ".join(lines) if lines else "no measurements yet"))
         else:
             self.totals.setText("")
@@ -1381,7 +1425,7 @@ class Main(DocumentOps, W.QMainWindow):
                 self.w_opacity.setValue(m.annot.opacity if m.annot.opacity >= 0 else 1)
                 for a, t in m.replies():
                     self.p_replies.addItem(f"{a}: {t}")
-                cv = m.custom()
+                cv = takeoff.values(m)
                 for name, (col, ed) in self.p_custom_editors.items():
                     val = custom_text(cv.get(name, ""))
                     ed.blockSignals(True)
@@ -1435,7 +1479,10 @@ class Main(DocumentOps, W.QMainWindow):
                 ed.activated.connect(lambda _i, n=col["name"], e=ed: self._commit_custom(n, e.currentText()))
             else:
                 ed = W.QLineEdit(placeholderText="number" if col["type"] == "number" else "")
-                ed.editingFinished.connect(lambda n=col["name"], e=ed: self._commit_custom(n, e.text()))
+                if col['type'] == 'formula':
+                    ed.setReadOnly(True)
+                else:
+                    ed.editingFinished.connect(lambda n=col["name"], e=ed: self._commit_custom(n, e.text()))
             ed.setEnabled(False)
             self.p_custom_form.addRow(col["name"], ed)
             self.p_custom_editors[col["name"]] = (col, ed)
@@ -1452,6 +1499,7 @@ class Main(DocumentOps, W.QMainWindow):
             return
         menu = W.QMenu(self)
         menu.addAction(tool_icon("add"), "Add column…").triggered.connect(self.add_column_dialog)
+        menu.addAction('Formula columns…', lambda: takeoff.open_workspace(self).tabs.setCurrentIndex(0))
         if self.doc.columns:
             rm = menu.addMenu(tool_icon("delete"), "Remove column")
             for c in self.doc.columns:
@@ -1499,6 +1547,7 @@ class Main(DocumentOps, W.QMainWindow):
             a.setEnabled(self.clipboard is not None)
             a.triggered.connect(lambda: self.paste_markup(pno, pt))
             return menu
+        self.cv.add_selection_actions(menu, pt)
         menu.addAction(tool_icon("properties"), "Properties").triggered.connect(lambda: self.show_panel("Properties"))
         menu.addSeparator()
         menu.addAction(tool_icon("copy"), "Copy").triggered.connect(self.copy_markup)
@@ -1574,12 +1623,8 @@ class Main(DocumentOps, W.QMainWindow):
         self._run(self.doc.add_from_dict, page, self.clipboard, off, msg="Pasted")
 
     def delete_selected(self):
-        m = self._selected()
-        if m is not None:
-            pno = m.page_no
-            self.cv.select(None)  # clear first: the panels must not touch a deleted markup
-            self._run(self.doc.delete, m)
-            self.cv.invalidate([pno])
+        if self.cv:
+            self.cv.delete_selection()
 
     # ---------- bookmarks / tool chest / search ----------
     def add_bookmark(self):
@@ -1650,11 +1695,14 @@ class Main(DocumentOps, W.QMainWindow):
         m = self._selected()
         if m is None:
             return self.statusBar().showMessage("Select a markup first.")
-        if not m.can_copy:
-            return self.statusBar().showMessage(f"A {m.subject or m.kind} markup cannot be saved as a tool. Shapes, lines, pens and text boxes can.")
+        if not self.chest.can_add(m):
+            return self.statusBar().showMessage(f"A {m.subject or m.kind} markup cannot be saved as a tool.")
         n, ok = W.QInputDialog.getText(self, "Tool Chest", "Name:", text=m.subject)
         if ok and n:
-            self.chest.add(n, m)
+            try:
+                self.chest.add(n, m)
+            except (ValueError, OSError) as exc:
+                return W.QMessageBox.warning(self, 'Tool Chest', str(exc))
             self._refresh_chest()
             self.show_panel("Tool Chest")
 

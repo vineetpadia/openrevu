@@ -440,7 +440,54 @@ def test_header_menu_lists_add_and_remove(win):
         w._header_menu(QtCore.QPoint(5, 5))
     finally:
         G.W.QMenu.exec_ = orig
-    assert called["actions"] == ["Add column…", "Remove column"]
+    assert called["actions"] == ["Add column…", "Formula columns…", "Remove column"]
+
+
+def test_split_view_and_tab_lifetime(win, app, tmp_path):
+    from openrevu.reference import toggle_reference
+    toggle_reference(win)
+    app.processEvents()
+    ref = win.reference
+    assert ref.view.doc is win.doc and ref.view.tool == 'Pan'
+    win.cv.set_zoom(1.4)
+    win.cv.goto_page(1)
+    assert ref.view.zoom == 1.4
+    assert ref.view.verticalScrollBar().value() == win.cv.verticalScrollBar().value()
+    ref.view.set_zoom(1.1)
+    assert win.cv.zoom == 1.1
+    ref.link.setChecked(False)
+    win.cv.set_zoom(1.3)
+    assert ref.view.zoom == 1.1
+    path = str(tmp_path / 'other.pdf')
+    d = fitz.open(); d.new_page(); d.save(path)
+    win.open(path)
+    app.processEvents()
+    assert ref.view.doc is not win.doc
+    ref.link.setChecked(True)
+    win.cv.set_zoom(1.25)
+    assert ref.view.zoom == 1.25
+    win.close_tab(0)
+    assert ref.view is None
+    win.close()
+
+
+def test_ratio_decision_and_formula_integration(win, monkeypatch):
+    from openrevu import scale_prompt, takeoff
+    win.doc.add_length(0, [(10, 20), (82, 20)])
+    takeoff.set_formula(win.doc, 'Extended', 'Value * 3')
+    win._after_change()
+    monkeypatch.setattr(win, '_form_dialog', lambda *a: {'Paper inches': '1', 'Real length': '2', 'Unit': 'ft'})
+    monkeypatch.setattr(QtWidgets.QInputDialog, 'getItem', lambda *a: ('This page', True))
+    rev = win.doc.revision
+    monkeypatch.setattr(scale_prompt, 'scale_choice', lambda *a: None)
+    win.scale_ratio()
+    assert win.doc.revision == rev
+    monkeypatch.setattr(scale_prompt, 'scale_choice', lambda *a: True)
+    win.scale_ratio()
+    assert float(win.mk_table.item(0, 7).text()) == 6
+    assert win.p_custom_editors['Extended'][1].isReadOnly()
+    win.undo()
+    assert win.doc.scale_for(0).unit_per_pt != 2/72
 
 
 def test_export_markup_summary_from_the_menu(win, tmp_path, monkeypatch):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import difflib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 
 import pymupdf as fitz  # PyMuPDF
@@ -27,6 +28,8 @@ class SheetCompare:
     words_removed: int = 0
     text_changes: list = field(default_factory=list)
     size_changed: bool = False
+    offset: tuple = (0, 0)  # translation applied to new page, in points
+    regions: list = field(default_factory=list)  # overlay rectangles in points
 
 
 def _dilate(mask, t):
@@ -51,6 +54,11 @@ def _gray(page, dpi, annots):
 def diff_pages(pa, pb, dpi=100, tolerance=1, annots=False):
     """Overlay of two pages. Returns (rgb bytes, width, height, changed_pixels, drawn_pixels).
     Red = only in the old page, blue = only in the new page, grey = in both. A missing page counts as blank."""
+    return _render(pa, pb, dpi, tolerance, annots, False, False)[:5]
+
+
+def _render(pa, pb, dpi, tolerance, annots, align, locate):
+    from .revision_diff import regions, translation
     ga, gb = _gray(pa, dpi, annots), _gray(pb, dpi, annots)
     w = max(g[0] for g in (ga, gb) if g)
     h = max(g[1] for g in (ga, gb) if g)
@@ -61,12 +69,28 @@ def diff_pages(pa, pb, dpi=100, tolerance=1, annots=False):
                 out[:g[1], :g[0]] = np.frombuffer(g[2], np.uint8).reshape(g[1], g[0])
             return out
         da, db = grid(ga) < 128, grid(gb) < 128
+        dx = dy = 0
+        if align and ga and gb:
+            if isinstance(align, tuple):
+                dx, dy = (round(d * dpi / 72) for d in align)
+            else:
+                dx, dy = translation(da, db, dpi * 2)
+            if dx or dy:
+                # Expand the canvas instead of clipping differences near an edge.
+                def shifted(mask, x, y):
+                    return np.pad(mask, ((max(0, y), max(0, -y)), (max(0, x), max(0, -x))))
+                da, db = shifted(da, -dx, -dy), shifted(db, dx, dy)
+                h, w = da.shape
         near_a, near_b = (_dilate(da, tolerance), _dilate(db, tolerance)) if tolerance > 0 else (da, db)
         only_old, only_new = da & ~near_b, db & ~near_a
         both = (da | db) & ~only_old & ~only_new
         rgb = np.full((h, w, 3), 255, np.uint8)
         rgb[both], rgb[only_old], rgb[only_new] = SAME_RGB, OLD_RGB, NEW_RGB
-        return rgb.tobytes(), w, h, int(only_old.sum() + only_new.sum()), int((da | db).sum())
+        changed = int(only_old.sum() + only_new.sum())
+        boxes = regions(only_old | only_new, max(4, dpi // 4)) if locate and changed else []
+        scale = 72 / dpi
+        return (rgb.tobytes(), w, h, changed, int((da | db).sum()), (dx * scale, dy * scale),
+                [tuple(v * scale for v in rect) for rect in boxes])
 
     def grid(g):  # pure Python: no tolerance
         out = bytearray(b"\xff" * (w * h))
@@ -87,7 +111,7 @@ def diff_pages(pa, pb, dpi=100, tolerance=1, annots=False):
         else:
             c = (255, 255, 255)
         rgb[3 * k:3 * k + 3] = bytes(c)
-    return bytes(rgb), w, h, changed, drawn
+    return bytes(rgb), w, h, changed, drawn, (0, 0), []
 
 
 def diff_text(pa, pb, limit=8):
@@ -139,25 +163,50 @@ def _pair(old, new, match):
 
 
 def compare_documents(old_path, new_path, out_path=None, match="sheet", dpi=100, tolerance=1,
-                      old_password=None, new_password=None, annots=False):
+                      old_password=None, new_password=None, annots=False, *, align=False, clouds=False, progress=None):
     """Compare two PDFs. match="sheet" pairs sheets by sheet number, match="page" pairs by position.
-    Writes an overlay PDF to out_path (if given) and returns one SheetCompare per sheet."""
+    Writes an overlay PDF to out_path (if given) and returns one SheetCompare per sheet.
+    align=True detects translations up to two inches; (dx, dy) shifts the new drawing
+    in points (right/down positive). clouds annotates localized changes.
+    progress(completed, total) runs as sheets are compared."""
     from .core import Document
     if match not in ("sheet", "page"):
         raise ValueError("match must be 'sheet' or 'page'")
-    old, new = Document(old_path, old_password), Document(new_path, new_password)
-    out = fitz.open() if out_path else None
+    if isinstance(align, tuple):
+        if len(align) != 2 or not all(-720 <= d <= 720 for d in align):
+            raise ValueError('Provide two offsets between -720 and 720 points')
+    elif not isinstance(align, bool):
+        raise ValueError('align must be a boolean or (dx, dy) in points')
+    if (align or clouds) and np is None:
+        raise ValueError('Alignment and revision clouds require NumPy')
+    with ExitStack() as stack:
+        old = Document(old_path, old_password)
+        stack.callback(old.doc.close)
+        new = Document(new_path, new_password)
+        stack.callback(new.doc.close)
+        out = stack.enter_context(fitz.open()) if out_path else None
+        return _compare(old, new, out, out_path, match, dpi, tolerance, annots, align, clouds, progress,
+                        old_password or new_password)
+
+
+def _compare(old, new, out, out_path, match, dpi, tolerance, annots, align, clouds, progress, secret):
+    from .core import cloud_points
     results = []
-    for i, j in _pair(old, new, match):
+    pairs = _pair(old, new, match)
+    if progress:
+        progress(0, len(pairs))
+    for i, j in pairs:
         pa = old.doc[i] if i is not None else None
         pb = new.doc[j] if j is not None else None
         label = _label(new, j) if j is not None else _label(old, i)
-        rgb, w, h, changed, drawn = diff_pages(pa, pb, dpi, tolerance, annots)
+        rgb, w, h, changed, drawn, offset, boxes = _render(pa, pb, dpi, tolerance, annots, align,
+                                                           i is not None and j is not None)
         wa, wr, notes = diff_text(pa, pb)
         status = "added" if pa is None else "removed" if pb is None else (
             "changed" if (changed > 0 or wa or wr) else "unchanged")
         r = SheetCompare(label, status, i, j, changed / drawn if drawn else 0.0, changed / (w * h), wa, wr, notes,
                          bool(pa is not None and pb is not None and (abs(pa.rect.width - pb.rect.width) > 1 or abs(pa.rect.height - pb.rect.height) > 1)))
+        r.offset, r.regions = offset, boxes
         results.append(r)
         if out is not None:
             pix = fitz.Pixmap(fitz.csRGB, w, h, rgb, False)
@@ -165,25 +214,33 @@ def compare_documents(old_path, new_path, out_path=None, match="sheet", dpi=100,
             pg.insert_image(pg.rect, pixmap=pix)
             note = {"added": "only in the new set", "removed": "only in the old set"}.get(status, f"{r.changed_fraction:.1%} of the drawing changed")
             pg.insert_text((18, 20), f"{label}: {status} ({note}).  Red = only in old, blue = only in new.", fontsize=9, color=(0.1, 0.1, 0.1))
+            if clouds:
+                for k, rect in enumerate(boxes, 1):
+                    box = fitz.Rect(rect) + (-5, -5, 5, 5)
+                    cloud = pg.add_polyline_annot(cloud_points(box))
+                    cloud.set_colors(stroke=(0.85, 0, 0.45))
+                    cloud.set_info(subject='Cloud', content=f'{label}: change {k}')
+                    cloud.update()
+        if progress:
+            progress(len(results), len(pairs))
     if out is not None:
         if not len(out):
             out.new_page()
-        secret = old_password or new_password            # an overlay of protected files is protected too
         enc = {"encryption": fitz.PDF_ENCRYPT_AES_256, "user_pw": secret, "owner_pw": secret + "-owner",
                "permissions": -1} if secret else {}
         out.save(out_path, garbage=3, deflate=True, **enc)
-        out.close()
-    old.doc.close(); new.doc.close()
     return results
 
 
 def write_csv(results, path):
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["sheet", "status", "old page", "new page", "drawing changed", "words added", "words removed", "size changed", "text changes"])
+        w.writerow(["sheet", "status", "old page", "new page", "drawing changed", "words added", "words removed", "size changed", "text changes",
+                    "new dx (pt)", "new dy (pt)", "regions (x0 y0 x1 y1 pt)"])
         for r in results:
             w.writerow([r.number, r.status, "" if r.old_page is None else r.old_page + 1, "" if r.new_page is None else r.new_page + 1,
-                        f"{r.changed_fraction:.4f}", r.words_added, r.words_removed, "yes" if r.size_changed else "", " | ".join(r.text_changes)])
+                        f"{r.changed_fraction:.4f}", r.words_added, r.words_removed, "yes" if r.size_changed else "", " | ".join(r.text_changes),
+                        *r.offset, ' | '.join(' '.join(f'{v:.2f}' for v in box) for box in r.regions)])
 
 
 def summarize(results) -> str:

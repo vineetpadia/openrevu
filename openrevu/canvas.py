@@ -1,10 +1,15 @@
 """Continuous-scroll PDF canvas with markup tools, selection, move and resize."""
 from __future__ import annotations
 
+from math import dist
+
 import pymupdf as fitz  # PyMuPDF
 from PyQt5 import QtCore, QtGui, QtWidgets as W
 
 from .core import UNITS, Document, Markup, Scale
+from .geometry import SnapIndex, constrain, vertex_action, vertices
+from .selection import SelectionOps
+from .scale_prompt import confirm_boundary
 
 GAP = 14
 DRAG_TOOLS = {"Rectangle", "Ellipse", "Line", "Arrow", "Cloud", "Highlight", "Underline", "Strikeout",
@@ -22,7 +27,12 @@ AREA_TOOLS = {"Rectangle", "Ellipse", "Cloud", "Highlight", "Underline", "Strike
               "Redact", "RectArea", "EllipseArea", "Viewport", "Snapshot", "CopyText", "Link", "Image", "Stamp", "Signature"}
 
 
-class Canvas(W.QGraphicsView):
+SNAP_TOOLS = POLY_TOOLS | ANGLE_TOOLS | {'Rectangle', 'Ellipse', 'Cloud', 'Line', 'Arrow', 'Diameter',
+                                         'RectArea', 'EllipseArea', 'Viewport', 'Calibrate', 'Count'}
+
+
+class Canvas(SelectionOps, W.QGraphicsView):
+    snap_changed = QtCore.pyqtSignal(bool)
     status = QtCore.pyqtSignal(str)
     changed = QtCore.pyqtSignal()          # document content changed
     selection_changed = QtCore.pyqtSignal()
@@ -43,7 +53,10 @@ class Canvas(W.QGraphicsView):
         self.width, self.opacity = 1.5, 1.0
         self.fill = None  # fill colour for new rectangles/ellipses; None = no fill
         self.stamp_text, self.count_group, self.depth = "APPROVED", "Count", 1.0
-        self.selected: Markup | None = None
+        self.selection: tuple[Markup, ...] = ()
+        self.snap_enabled = False
+        self._snap_page = self._snap_index = self._cue = None
+        self.setMouseTracking(True)
         self.tool_chest_item = None  # callable(pno, pt) when placing a tool chest item
         self._rects: list[QtCore.QRectF] = []
         self._pix: dict[int, W.QGraphicsPixmapItem] = {}
@@ -53,7 +66,7 @@ class Canvas(W.QGraphicsView):
         self._pg = None
         self._start = None
         self._pts: list = []
-        self._mode = None   # 'move' | 'resize' | 'pan' | None
+        self._mode = None   # move, resize, vertex, marquee, or pan
         self._last = None
         self._cur_page = 0
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
@@ -63,12 +76,15 @@ class Canvas(W.QGraphicsView):
     def set_tool(self, name: str):
         self.tool = name
         self._reset()
+        if name == 'Select':
+            self._draw_selection()
         self.tool_chest_item = None
         shapes = {"Select": QtCore.Qt.ArrowCursor, "Pan": QtCore.Qt.OpenHandCursor, "Note": QtCore.Qt.PointingHandCursor}
         self.viewport().setCursor(shapes.get(name, QtCore.Qt.CrossCursor))
 
     # ---------- layout & rendering ----------
     def relayout(self):
+        self._cue = None
         self.scene().clear()
         self._pix.clear()
         self._overlay.clear()
@@ -116,6 +132,8 @@ class Canvas(W.QGraphicsView):
 
     def invalidate(self, pages=None):
         """Re-render pages (all if None) after an edit."""
+        self._snap_index = self._snap_page = None
+        self._clear_cue()
         for i in list(self._pix) if pages is None else pages:
             if i in self._pix:
                 self.scene().removeItem(self._pix.pop(i))
@@ -124,13 +142,11 @@ class Canvas(W.QGraphicsView):
 
     def reload(self):
         """Layout changed (pages added/removed/rotated/zoomed)."""
-        if self.selected is not None:
-            old = self.selected
-            self.selected = None
-            try:
-                self.selected = self._refind(old)
-            except RuntimeError:  # stale object: fall back to xref identity captured earlier
-                pass
+        self._reset()
+        self._snap_index = self._snap_page = None
+        if self.selection:
+            wanted = {(m.page_no, m._xref) for m in self.selection}
+            self.selection = tuple(m for m in self.doc.markups() if (m.page_no, m.xref) in wanted)
             self.selection_changed.emit()
         self.relayout()
 
@@ -204,21 +220,21 @@ class Canvas(W.QGraphicsView):
 
     def _draw_selection(self):
         self._clear_overlay()
-        m = self.selected
-        if not m:
-            return
-        try:
-            r = self._srect(m.page_no, m.rect).adjusted(-3, -3, 3, 3)
-        except Exception:
-            self.selected = None
-            return
         pen = QtGui.QPen(QtGui.QColor(0, 120, 255), 1, QtCore.Qt.DashLine)
-        box = self.scene().addRect(r, pen)
-        h = self.scene().addRect(QtCore.QRectF(r.right() - HANDLE / 2, r.bottom() - HANDLE / 2, HANDLE, HANDLE),
-                                 QtGui.QPen(QtGui.QColor(0, 120, 255)), QtGui.QBrush(QtCore.Qt.white))
-        for it in (box, h):
+        try:
+            for m in self.selection:
+                r = self._srect(m.page_no, m.rect).adjusted(-3, -3, 3, 3)
+                self._overlay.append(self.scene().addRect(r, pen))
+                if len(self.selection) == 1:
+                    handles = [self._to_scene(m.page_no, p) for p in vertices(m)]
+                    for pt in [r.bottomRight(), *handles]:
+                        box = QtCore.QRectF(pt.x() - HANDLE / 2, pt.y() - HANDLE / 2, HANDLE, HANDLE)
+                        self._overlay.append(self.scene().addRect(box, QtGui.QPen(pen.color()), QtGui.QBrush(QtCore.Qt.white)))
+        except (RuntimeError, ValueError, IndexError):
+            self.selection = ()
+            return self._clear_overlay()
+        for it in self._overlay:
             it.setZValue(10)
-            self._overlay.append(it)
 
     def set_hits(self, hits):
         self._hits = hits
@@ -236,10 +252,50 @@ class Canvas(W.QGraphicsView):
                 it.setZValue(5)
                 self._hit_items.append(it)
 
-    def select(self, m: Markup | None):
-        self.selected = m
-        self._draw_selection()
-        self.selection_changed.emit()
+    def set_snap_enabled(self, enabled):
+        self.snap_enabled = bool(enabled)
+        self._clear_cue()
+        self.snap_changed.emit(self.snap_enabled)
+        self.status.emit('Vector snapping on (Alt to bypass)' if enabled else 'Vector snapping off')
+
+    def _clear_cue(self):
+        if self._cue is not None:
+            self.scene().removeItem(self._cue)
+            self._cue = None
+
+    def leaveEvent(self, ev):
+        self._clear_cue()
+        super().leaveEvent(ev)
+
+    def _precision(self, pno, pt, modifiers, anchor=None, show=False):
+        self._clear_cue()
+        if self.tool not in SNAP_TOOLS and self._mode != 'vertex':
+            return pt
+        kind = None
+        if self.snap_enabled and not modifiers & QtCore.Qt.AltModifier:
+            if self._snap_page != pno:
+                try:
+                    self._snap_index = SnapIndex(self.doc._page(pno))
+                except Exception as exc:
+                    self._snap_index = None
+                    self.status.emit(f'Cannot extract vectors: {exc}')
+                self._snap_page = pno
+            if self._snap_index is not None:
+                pt, kind = self._snap_index.nearest(pt, 8 / self.zoom)
+        if anchor and modifiers & QtCore.Qt.ShiftModifier:
+            constrained = constrain(anchor, pt)
+            if not kind or dist(pt, constrained) > 1e-6:
+                kind = '45° lock'
+            pt = constrained
+        if show and kind:
+            color = QtGui.QColor('#087e45' if kind == 'Endpoint' else '#bd3600')
+            self._cue = self.scene().addRect(-5, -5, 10, 10, QtGui.QPen(color, 2))
+            self._cue.setPos(self._to_scene(pno, pt))
+            self._cue.setZValue(20)
+            label = W.QGraphicsSimpleTextItem(kind, self._cue)
+            label.setBrush(color)
+            label.setPos(9, -22)
+        return pt
 
     # ---------- mouse ----------
     def mousePressEvent(self, ev):
@@ -267,9 +323,12 @@ class Canvas(W.QGraphicsView):
         if self._pg is not None and self._pg != pno and (self._pts or self._start):
             return  # multi-click tools stay on one page
         self._pg = pno
+        pt = self._precision(pno, pt, ev.modifiers(), self._pts[-1] if self._pts else None, True)
         if t in DRAG_TOOLS or t == "Pen":
             self._start, self._pts = pt, [pt]
         elif t in POLY_TOOLS or t in ANGLE_TOOLS:
+            if self._pts and dist(self._pts[-1], pt) < 1e-5:
+                return
             self._pts.append(pt)
             if t in ANGLE_TOOLS and len(self._pts) == 3:
                 self._finish_angle()
@@ -293,18 +352,40 @@ class Canvas(W.QGraphicsView):
                 self._done([pno])
 
     def _press_select(self, ev, pno, pt, sp):
-        if self.selected and self.selected.page_no == pno:
+        toggle = bool(ev.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.ShiftModifier))
+        if not toggle and len(self.selection) == 1 and self.selected.page_no == pno:
+            if ev.modifiers() & QtCore.Qt.AltModifier:
+                action = vertex_action(self.selected, pt, HANDLE / self.zoom)
+                if action:
+                    return self._apply_vertex_action(action)
+            for i, vertex in enumerate(vertices(self.selected)):
+                if dist(vertex, pt) * self.zoom <= HANDLE / 2 + 1:
+                    self._mode, self._start, self._pg, self._vertex = 'vertex', pt, pno, i
+                    return
             hr = self._srect(pno, self.selected.rect).adjusted(-3, -3, 3, 3)
             if QtCore.QRectF(hr.right() - HANDLE, hr.bottom() - HANDLE, 2 * HANDLE, 2 * HANDLE).contains(sp):
                 self._mode, self._start, self._pg = "resize", pt, pno
                 return
         hit = self.doc.markup_at(pno, pt, tol=4 / self.zoom)
-        self.select(hit)
+        if toggle:
+            if hit:
+                self.select(hit, toggle=True)
+            else:
+                self._mode, self._start, self._pg = 'marquee', pt, pno
+            return
+        self.select(hit, preserve=True)
         if hit:
             self._mode, self._start, self._pg = "move", pt, pno
         else:
             self._mode, self._last = "pan", ev.pos()
             self._click = (ev.pos(), pno, pt)
+
+    def _vertex_points(self, sp, ev):
+        pts = vertices(self.selected)
+        i = self._vertex
+        anchor = pts[i - 1 if i else 1]
+        pts[i] = self._precision(self._pg, self._to_pdf(self._pg, sp), ev.modifiers(), anchor, True)
+        return pts
 
     def mouseMoveEvent(self, ev):
         if self._mode == "pan":
@@ -314,22 +395,37 @@ class Canvas(W.QGraphicsView):
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - d.y())
             return
         sp = self.mapToScene(ev.pos())
-        if self._mode in ("move", "resize") and self.selected is not None:
+        if self._mode == 'vertex' and self.selected:
+            pts = self._vertex_points(sp, ev)
+            self._pts = pts + (pts[:1] if self.selected.kind == 'Polygon' else [])
+            return self._preview()
+        if self._mode in ('marquee', 'move', 'resize'):
             cur = self._to_pdf(self._pg, sp)
-            r = fitz.Rect(self.selected.rect)
-            if self._mode == "move":
-                r = r + (cur[0] - self._start[0], cur[1] - self._start[1]) * 2
+            dx, dy = cur[0] - self._start[0], cur[1] - self._start[1]
+            if self._mode == 'marquee':
+                rects = [fitz.Rect(self._start, cur).normalize()]
+            elif self._mode == 'move':
+                rects = [m.rect + (dx, dy) * 2 for m in self.selection]
+            elif self.selected:
+                r = self.selected.rect
+                rects = [fitz.Rect(r.x0, r.y0, max(r.x1 + dx, r.x0 + 2), max(r.y1 + dy, r.y0 + 2))]
             else:
-                r = fitz.Rect(r.x0, r.y0, max(r.x1 + cur[0] - self._start[0], r.x0 + 2),
-                              max(r.y1 + cur[1] - self._start[1], r.y0 + 2))
+                return
             self._clear_overlay()
-            it = self.scene().addRect(self._srect(self._pg, r), QtGui.QPen(QtGui.QColor(0, 120, 255), 1.5))
-            it.setZValue(10)
-            self._overlay.append(it)
+            for r in rects:
+                it = self.scene().addRect(self._srect(self._pg, r), QtGui.QPen(QtGui.QColor(0, 120, 255), 1.5))
+                it.setZValue(10)
+                self._overlay.append(it)
             return
-        if self._pg is None:
+        if not (self._start or self._pts):
+            pno = self.page_at(sp)
+            if pno is not None and self.tool in SNAP_TOOLS:
+                self._precision(pno, self._to_pdf(pno, sp), ev.modifiers(), show=True)
+            else:
+                self._clear_cue()
             return super().mouseMoveEvent(ev)
-        cur = self._to_pdf(self._pg, sp)
+        anchor = self._start or self._pts[-1]
+        cur = self._precision(self._pg, self._to_pdf(self._pg, sp), ev.modifiers(), anchor, True)
         if self._start:
             self._pts = self._pts + [cur] if self.tool == "Pen" else [self._start, cur]
             self._preview()
@@ -348,7 +444,9 @@ class Canvas(W.QGraphicsView):
             pts, pno, t, d = list(self._pts), self._pg, self.tool, self.doc
             self._reset()
             need = 3 if t in ("Area", "Perimeter", "Volume") else 2
-            if len(pts) < need:
+            if need == 3 and pts[0] == pts[-1]:
+                pts.pop()  # clicking the first snapped vertex explicitly closes the outline
+            if len(pts) < need or (t != 'Polyline' and not confirm_boundary(self, d, pno, pts)):
                 return self.invalidate([pno])
             c = self.color
             if t == "Length":
@@ -365,6 +463,16 @@ class Canvas(W.QGraphicsView):
             self._done([pno])
 
     def mouseReleaseEvent(self, ev):
+        if self._mode == 'vertex':
+            sp = self.mapToScene(ev.pos())
+            moved = dist(self._start, self._to_pdf(self._pg, sp)) * self.zoom > 1
+            pts = self._vertex_points(sp, ev) if moved and self.selected else None
+            self._reset()
+            if pts:
+                self.set_vertices(pts)
+            else:
+                self._draw_selection()
+            return
         mode, self._mode = self._mode, None
         if mode == "pan":
             if self.tool == "Pan":
@@ -374,28 +482,26 @@ class Canvas(W.QGraphicsView):
                 self._follow_link(click[1], click[2])     # a click that did not drag
             return
         sp = self.mapToScene(ev.pos())
-        if mode in ("move", "resize") and self.selected is not None:
-            cur = self._to_pdf(self._pg, sp)
-            m, pno = self.selected, self._pg
-            try:
-                if mode == "move":
-                    dx, dy = cur[0] - self._start[0], cur[1] - self._start[1]
-                    if abs(dx) + abs(dy) > 0.5:
-                        m.move(dx, dy)
-                else:
-                    r = m.rect
-                    m.resize(fitz.Rect(r.x0, r.y0, max(r.x1 + cur[0] - self._start[0], r.x0 + 2),
-                                       max(r.y1 + cur[1] - self._start[1], r.y0 + 2)))
-            except ValueError as e:
-                self.status.emit(str(e))
-            self._start = None
-            self.selected = self._refind(m)
-            self._done([pno])
-            self.selection_changed.emit()
+        if mode in ('marquee', 'move', 'resize'):
+            pno, start = self._pg, self._start
+            cur = self._to_pdf(pno, sp)
+            self._reset()
+            if mode == 'marquee':
+                return self._marquee(pno, fitz.Rect(start, cur).normalize())
+            dx, dy = cur[0] - start[0], cur[1] - start[1]
+            if abs(dx) + abs(dy) <= 0.5 or not self.selected:
+                return self._draw_selection()
+            if mode == 'move':
+                self.move_selection(dx, dy)
+            else:
+                r = self.selected.rect
+                self._edit_selection(lambda m: m.resize(fitz.Rect(r.x0, r.y0, max(r.x1 + dx, r.x0 + 2),
+                                                                  max(r.y1 + dy, r.y0 + 2))))
             return
         if not (self._start and self._pg is not None):
             return
-        a, b = self._start, self._to_pdf(self._pg, sp)
+        a = self._start
+        b = self._precision(self._pg, self._to_pdf(self._pg, sp), ev.modifiers(), a)
         pts, pno, self._start, self._pts = self._pts, self._pg, None, []
         self._clear_overlay()
         if abs(a[0] - b[0]) + abs(a[1] - b[1]) < 3 and self.tool not in ("Stamp", "Signature", "Image"):
@@ -403,17 +509,12 @@ class Canvas(W.QGraphicsView):
         self._commit_drag(pno, a, b, pts)
         self._pg = None
 
-    def _refind(self, m: Markup):
-        xref, pno = m._annot.xref if m._gen == self.doc.generation else m._xref, m.page_no
-        for x in self.doc.markups():
-            if x.xref == xref and x.page_no == pno:
-                return x
-        return None
-
     def _commit_drag(self, pno, a, b, pts):
         r, t = fitz.Rect(a, b).normalize(), self.tool
         if t in AREA_TOOLS and (r.width < 1 or r.height < 1) and not (t in ("Stamp", "Signature", "Image") and r.width < 20):
             self.status.emit("Drag a region with some width and some height. A straight horizontal or vertical drag has no area.")
+            return self.invalidate([pno])
+        if t in ('RectArea', 'EllipseArea', 'Diameter') and not confirm_boundary(self, self.doc, pno, [a, b]):
             return self.invalidate([pno])
         try:
             self._create_markup(pno, a, b, pts)
@@ -487,18 +588,25 @@ class Canvas(W.QGraphicsView):
             self._add_link(pno, r)
             return self._done([pno])
         elif t == "Calibrate":
-            self._calibrate(pno, a, b)
-            return self._done(None)
+            if self._calibrate(pno, a, b):
+                self._done(None)
+            return
         elif t == "Viewport":
             txt, ok = W.QInputDialog.getText(self, "Viewport scale", "paper inches : real length : unit  (e.g. 0.5:1:ft)", text="0.25:1:ft")
             if ok:
                 try:
                     pi, rl, un = txt.split(":")
-                    d.add_viewport(pno, r, Scale.from_ratio(float(pi), float(rl), un.strip()))
+                    from .scale_prompt import scale_choice
+                    sc = Scale.from_ratio(float(pi), float(rl), un.strip())
+                    choice = scale_choice(self, self.doc, [pno])
+                    if choice is None:
+                        return
+                    d.add_viewport(pno, r, sc, recalculate=choice)
                     self.status.emit("Viewport added: measurements inside it use its own scale")
+                    self._done(None)
                 except ValueError as e:
                     self.status.emit(f"Invalid viewport: {e}")
-            return self._done(None)
+            return
         self._done([pno])
 
     def _finish_angle(self):
@@ -569,13 +677,20 @@ class Canvas(W.QGraphicsView):
             sc = Scale.from_calibration(a, b, ln, unit)
         except ValueError as e:
             return self.status.emit(str(e))
+        from .scale_prompt import scale_choice
+        choice = scale_choice(self, self.doc, None if scope == 'All pages' else [pno])
+        if choice is None:
+            return
         if scope == "All pages":
-            self.doc.set_scale(sc, reset_pages=True)
+            self.doc.set_scale(sc, reset_pages=True, recalculate=choice)
         else:
-            self.doc.set_scale(sc, page=pno)
+            self.doc.set_scale(sc, page=pno, recalculate=choice)
         self.status.emit(f"Scale set: {ln} {unit} = {fitz.Point(a).distance_to(b):.1f} pt ({scope.lower()})")
+        return True
 
     def _reset(self):
+        self._mode = None
+        self._clear_cue()
         self._pts, self._start, self._pg = [], None, None
         self._clear_overlay()
 
@@ -619,7 +734,7 @@ class Canvas(W.QGraphicsView):
         pt = self._to_pdf(pno, sp)
         hit = self.doc.markup_at(pno, pt, tol=4 / self.zoom)
         if hit is not None:
-            self.select(hit)
+            self.select(hit, preserve=True)
         self.context_requested.emit(hit, ev.globalPos(), pno, pt)
 
     def wheelEvent(self, ev):
@@ -629,13 +744,22 @@ class Canvas(W.QGraphicsView):
             super().wheelEvent(ev)
 
     def keyPressEvent(self, ev):
-        if ev.key() == QtCore.Qt.Key_Escape:
+        qt, key, mods = QtCore.Qt, ev.key(), ev.modifiers()
+        arrows = {qt.Key_Left: (-1, 0), qt.Key_Right: (1, 0), qt.Key_Up: (0, -1), qt.Key_Down: (0, 1)}
+        if key == qt.Key_Escape:
             self.cancel()
-            self.invalidate()
-        elif ev.key() in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace) and self.selected is not None:
-            pno = self.selected.page_no
-            self.doc.delete(self.selected)
             self.select(None)
-            self._done([pno])
+        elif key == qt.Key_F8:
+            self.set_snap_enabled(not self.snap_enabled)
+        elif key == qt.Key_G and mods & qt.ControlModifier:
+            self.ungroup_selection() if mods & qt.ShiftModifier else self.group_selection()
+        elif ev.matches(QtGui.QKeySequence.SelectAll):
+            self.select_all()
+        elif key in arrows and self.selected and self.tool == 'Select':
+            step = 10 if mods & qt.ShiftModifier else 1
+            dx, dy = arrows[key]
+            self.move_selection(dx * step, dy * step)
+        elif key in (qt.Key_Delete, qt.Key_Backspace) and self.selected is not None:
+            self.delete_selection()
         else:
             super().keyPressEvent(ev)

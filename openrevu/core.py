@@ -7,11 +7,14 @@ import getpass
 import json
 import math
 import os
+import tempfile
+import weakref
 from dataclasses import dataclass
+from typing import BinaryIO
 
 import pymupdf as fitz  # PyMuPDF
 
-from ._util import mutates as _mutates
+from ._util import mutates as _mutates, undo_step
 from .pages import PageOps
 from .sheets import SheetOps
 
@@ -35,6 +38,10 @@ class Scale:
     """Maps PDF points to real-world units: real = unit_per_pt * points."""
     unit: str = "ft"
     unit_per_pt: float = 1 / 72 / 12  # 1 pt == 1/72 in, i.e. 1:1 paper
+
+    def __post_init__(self):
+        if self.unit not in UNITS or not math.isfinite(self.unit_per_pt) or self.unit_per_pt <= 0:
+            raise ValueError("invalid scale")
 
     @classmethod
     def from_calibration(cls, p1, p2, real_length: float, unit: str) -> "Scale":
@@ -293,8 +300,11 @@ class Markup:
             self.d.doc.xref_set_key(self.xref, STATUS_KEY, "null")
 
     def _children(self):
+        # Older documents used bare numbers. New links are real PDF references
+        # so garbage collection can renumber parents without orphaning children.
+        keys = (str(self.xref), f"{self.xref} 0 R")
         return [a for a in self._page.annots() or []
-                if _xget(self.d.doc, a.xref, PARENT_KEY) == str(self.xref)]
+                if _xget(self.d.doc, a.xref, PARENT_KEY) in keys]
 
     def points(self):
         """Geometry in visual coordinates: list of points; for Ink, list of strokes."""
@@ -352,9 +362,11 @@ class Markup:
             return pts[len(pts) // 2]
         return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
 
-    def _redraw_label(self, kind, val, unit):
+    def _redraw_label(self, kind, val, unit, children=None):
         """Replace the label of this measurement. Does nothing if it has no label."""
-        labels = [c for c in self._children() if c.info.get("subject") == "Label"]
+        if children is None:
+            children = self._children_markups()
+        labels = [c.annot for c in children if c.subject == "Label"]
         if not labels:
             return
         for c in labels:
@@ -368,10 +380,11 @@ class Markup:
         k, val, unit = self.measurement()
         self._redraw_label(k, val, unit)
 
-    def _remeasure(self, kind):
-        """Compute the value again from the geometry (after a resize), store it with the unit of the scale that was
-        used, and redraw the label. The scale is looked up in the same way as when the measurement was made."""
+    def _remeasure(self, kind, children=None):
+        """After resizing or recalibrating, update value, unit and label together from geometry."""
         d, pno = self.d, self.page_no
+        if children is None:
+            children = self._children_markups()
         if self.kind == "Circle":
             l, t, r_, b_ = self._rd()
             vr = self.rect
@@ -388,13 +401,22 @@ class Markup:
             elif kind == "angle":
                 val = angle_deg(*pts)
             else:
-                cut = sum(sc.area(c.points()) for c in self._children_markups() if c.subject == "Cutout")
+                cut = sum(sc.area(c.points()) for c in children if c.subject == "Cutout")
                 val = sc.area(pts) - cut
                 if kind == "volume":
-                    val *= float(_xget(d.doc, self.xref, DEPTH_KEY) or 1)
+                    # Depth is a real-world length, not a distance on paper. Keep
+                    # that length fixed even when the calibration changes units.
+                    old_unit = self.measurement()[2]
+                    depth = float(_xget(d.doc, self.xref, DEPTH_KEY) or 0)
+                    if old_unit not in UNITS or not math.isfinite(depth) or depth <= 0:
+                        raise ValueError("cannot remeasure volume without a valid depth and unit")
+                    if old_unit != sc.unit:
+                        depth *= UNITS[sc.unit] / UNITS[old_unit]
+                        d.doc.xref_set_key(self.xref, DEPTH_KEY, repr(depth))
+                    val *= depth
         unit = "deg" if kind == "angle" else sc.unit
         d.doc.xref_set_key(self.xref, MEASURE_KEY, f"({kind}:{val:.10g}:{unit})")
-        self._redraw_label(kind, val, unit)
+        self._redraw_label(kind, val, unit, children)
 
     def _apply(self, new_u: fitz.Rect, children=True):
         """Map the annotation's current (API-space) bbox onto new_u, scaling vertices accordingly."""
@@ -480,7 +502,7 @@ class Document(SheetOps, PageOps):
         encrypted = bool(self.doc.needs_pass)
         if encrypted and not (password and self.doc.authenticate(password)):
             raise PermissionError("password required or incorrect")
-        self.path = path
+        self.path = self._loaded_path = path
         self._password = password if encrypted else None  # re-applied on save so protection is never silently dropped
         self.author = getpass.getuser()
         self._depth = 0
@@ -491,8 +513,10 @@ class Document(SheetOps, PageOps):
         self.viewports: list = []
         self.unit_style, self.fraction = "decimal", 16
         self.columns: list = []   # custom Markups List columns: {"name", "type", "choices"}
-        self._undo: list[bytes] = []
-        self._redo: list[bytes] = []
+        self._undo: list[bytes | BinaryIO] = []
+        self._redo: list[bytes | BinaryIO] = []
+        weakref.finalize(self, self._release_history, self._undo, self._redo)
+        self._prior_scales = None
         self.modified = False
         self.default_scale, self.page_scales = self._load_scales()
 
@@ -512,6 +536,7 @@ class Document(SheetOps, PageOps):
     def _invalidate_pages(self):
         """Call after anything that renumbers/replaces pages or reopens the document."""
         self._pcache = {}
+        self._prior_scales = None
         self.revision += 1
         self.generation += 1
 
@@ -536,37 +561,86 @@ class Document(SheetOps, PageOps):
     # --- undo / redo ---
     MAX_UNDO = 30
 
-    def checkpoint(self):
+    MAX_UNDO_BYTES = 64 * 1024 * 1024  # retained bytes across BOTH stacks; one transient PDF during serialization
+
+    def _history_snapshot(self):
+        data = self._snapshot()  # applies the same encryption as recovery, before any disk I/O
+        used = sum(len(s) for s in self._undo + self._redo if isinstance(s, bytes))
+        if used + len(data) <= self.MAX_UNDO_BYTES:
+            return data
+        # Private, anonymous where possible, OS-deleted on close (even on process exit).
+        spill = tempfile.TemporaryFile()
+        try:
+            spill.write(data)
+            spill.flush()
+        except Exception:
+            spill.close()
+            raise
+        return spill
+
+    @staticmethod
+    def _discard(snapshot):
+        if not isinstance(snapshot, bytes):
+            snapshot.close()
+
+    @staticmethod
+    def _release_history(*stacks):
+        for stack in stacks:
+            while stack:
+                Document._discard(stack.pop())
+
+    def clear_history(self):
+        """Release both stacks, including any temporary files, immediately."""
+        self._release_history(self._undo, self._redo)
+        self._prior_scales = None
+
+    def _record(self, snapshot):
         self.revision += 1
-        self._store_scales()
-        self._undo.append(self._dump())
-        del self._undo[:-self.MAX_UNDO]
-        self._redo = []
+        self._undo.append(snapshot)
+        while len(self._undo) > self.MAX_UNDO:
+            self._discard(self._undo.pop(0))
+        while self._redo:
+            self._discard(self._redo.pop())
         self.modified = True
 
-    def _reopen(self, data: bytes):
+    def checkpoint(self):
+        if not self._depth:
+            self._record(self._history_snapshot())
+            self._prior_scales = None
+
+    def _reopen(self, data):
+        if not isinstance(data, bytes):
+            data.seek(0)
+            data = data.read()
+        # Don't abandon the current PDF if reading a spill or authenticating fails.
+        replacement = fitz.open("pdf", data)
+        if replacement.needs_pass and not replacement.authenticate(self._password or ""):
+            replacement.close()
+            raise PermissionError("cannot unlock undo snapshot")
         self._invalidate_pages()
         self.doc.close()
-        self.doc = fitz.open("pdf", data)
-        if self.doc.needs_pass:
-            self.doc.authenticate(self._password)
+        self.doc = replacement
         self.default_scale, self.page_scales = self._load_scales()
 
-    def undo(self) -> bool:
-        if not self._undo:
+    def _restore(self, source, destination):
+        if not source:
             return False
-        self._redo.append(self._snapshot())
-        self._reopen(self._undo.pop())
+        current = self._history_snapshot()
+        try:
+            self._reopen(source[-1])
+        except Exception:
+            self._discard(current)
+            raise
+        destination.append(current)
+        self._discard(source.pop())
         self.modified = True
         return True
 
+    def undo(self) -> bool:
+        return self._restore(self._undo, self._redo)
+
     def redo(self) -> bool:
-        if not self._redo:
-            return False
-        self._undo.append(self._snapshot())
-        self._reopen(self._redo.pop())
-        self.modified = True
-        return True
+        return self._restore(self._redo, self._undo)
 
     def _snapshot(self) -> bytes:
         self._store_scales()
@@ -582,10 +656,7 @@ class Document(SheetOps, PageOps):
 
     def _dump(self) -> bytes:
         """Serialize for the undo history; protected documents never leave plaintext copies in memory."""
-        if self._password:
-            return self.doc.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=self._password,
-                                    owner_pw=self._password + "-owner", permissions=-1)
-        return self.doc.tobytes()
+        return self.doc.tobytes(**self._encryption_kwargs())
 
     # --- scales (default + per page), persisted in PDF keywords ---
     def _load_scales(self):
@@ -694,39 +765,103 @@ class Document(SheetOps, PageOps):
                 out[m.subject] = out.get(m.subject, 0.0) + v
         return out
 
-    def scale_at(self, pno: int, pts) -> Scale:
-        """Scale that applies at the centroid of pts: the innermost-last viewport containing it, else the page scale."""
-        pts = list(pts)
-        c = fitz.Point(sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
-        for p, r, sc in reversed(self.viewports):
-            if p == pno and r.contains(c):
+    @staticmethod
+    def _scale_at(pno, center, default, overrides, viewports):
+        for p, r, sc in reversed(viewports):
+            if p == pno and r.contains(center):
                 return sc
-        return self.scale_for(pno)
+        return overrides.get(pno, default)
 
-    def add_viewport(self, pno: int, rect, scale: Scale):
+    def scale_at(self, pno: int, pts) -> Scale:
+        """Scale at the centroid of pts: last matching viewport, else page scale."""
+        center = fitz.Point(self._centroid(list(pts)))
+        return self._scale_at(pno, center, self.default_scale, self.page_scales, self.viewports)
+
+    def _remember_scales(self):
+        # Only the immediately following recalculation can join this edit. A new
+        # edit, save or undo clears this context, not a read (e.g. a GUI prompt).
+        self._prior_scales = self.default_scale, self.page_scales.copy(), self.viewports.copy()
+
+    def _measurements_with_children(self, pages):
+        # Index children once per page before redrawing any labels. A page with
+        # hundreds of takeoffs should not require hundreds of annotation scans.
+        for pno in pages:
+            page = self.doc[pno]
+            parents, children = [], {}
+            for a in page.annots() or []:
+                parent = _xget(self.doc, a.xref, PARENT_KEY)
+                if parent:
+                    key = parent.removesuffix(" 0 R")  # also accept legacy bare xrefs
+                    children.setdefault(key, []).append(Markup(a, pno, page, self))
+                elif _xget(self.doc, a.xref, MEASURE_KEY) and not _xget(self.doc, a.xref, "IRT"):
+                    parents.append(Markup(a, pno, page, self))
+            for m in parents:
+                yield m, children.get(str(m.xref), ())
+
+    def recalculate_measurements(self, pages=None) -> int:
+        """Recompute scaled measurements and their labels, returning the number recalculated.
+
+        Immediately after set_scale/add_viewport/remove_viewport, join that undo step
+        and only touch measurements whose effective scale changed. Otherwise this
+        is an independent refresh of the requested pages (default: all). Prefer
+        recalculate=True on the setter for atomic rollback of both operations.
+        """
+        selected = range(self.page_count) if pages is None else sorted(set(pages))
+        self._check(selected)
+        prior = self._prior_scales
+        with undo_step(self, merge=prior is not None):
+            self._prior_scales = None
+            count = 0
+            for m, children in self._measurements_with_children(selected):
+                measure = m.measurement()
+                if not measure or measure[0] not in RESIZABLE_MEASURES or measure[0] == "angle":
+                    continue
+                if prior is not None:
+                    pts = [m.rect.tl, m.rect.br] if m.kind == "Circle" else m.points()
+                    center = fitz.Point(self._centroid(pts))
+                    if self._scale_at(m.page_no, center, *prior) == self.scale_at(m.page_no, pts):
+                        continue  # another viewport or page override still controls this markup
+                m._remeasure(measure[0], children)
+                count += 1
+            return count
+
+    @_mutates
+    def add_viewport(self, pno: int, rect, scale: Scale, *, recalculate=False):
         """Give a region of a page its own scale (e.g. a detail drawn at a different scale)."""
         self._check([pno])
         r = fitz.Rect(rect).normalize()
         if r.is_empty:
             raise ValueError("viewport must have an area")
-        self.checkpoint()
+        self._remember_scales()
         self.viewports.append((pno, r, scale))
+        if recalculate:
+            self.recalculate_measurements([pno])
 
-    def remove_viewport(self, index: int):
-        self.checkpoint()
-        del self.viewports[index]
+    @_mutates
+    def remove_viewport(self, index: int, *, recalculate=False):
+        self._remember_scales()
+        pno, _, _ = self.viewports.pop(index)
+        if recalculate:
+            self.recalculate_measurements([pno])
 
-    def set_scale(self, scale: Scale, page: int | None = None, pages=None, reset_pages: bool = False):
+    @_mutates
+    def set_scale(self, scale: Scale, page: int | None = None, pages=None, reset_pages: bool = False, *, recalculate=False):
         """Set the default scale, or the scale of one page / a list of pages.
-        reset_pages=True also clears every per-page override (apply to all pages)."""
-        self.checkpoint()
+        reset_pages=True also clears every per-page override (apply to all pages).
+        Keep existing measurements unless recalculate=True is explicitly selected."""
+        selected = list(pages) if pages is not None else ([page] if page is not None else None)
+        if selected is not None:
+            self._check(selected)
+        self._remember_scales()
         if reset_pages:
             self.page_scales = {}
-        if pages is not None or page is not None:
-            for p in ([page] if pages is None else pages):
+        if selected is not None:
+            for p in selected:
                 self.page_scales[p] = scale
         else:
             self.default_scale = scale
+        if recalculate:
+            self.recalculate_measurements(None if reset_pages else selected)
 
     @property
     def page_count(self) -> int:
@@ -905,7 +1040,7 @@ class Document(SheetOps, PageOps):
         a = self._page(pno).add_freetext_annot(self._ru(pno, r), text, fontsize=10, text_color=color, fill_color=(1, 1, 1))
         a.set_info(title=self.author, subject="Label")
         a.update()
-        self.doc.xref_set_key(a.xref, PARENT_KEY, str(parent.xref))
+        self.doc.xref_set_key(a.xref, PARENT_KEY, f"{parent.xref} 0 R")
 
     @staticmethod
     def _centroid(pts):
@@ -946,7 +1081,7 @@ class Document(SheetOps, PageOps):
             raise ValueError("cutouts exceed the area")
         kind, unit, txt = "area", sc.unit, f"{v:.2f} {sc.unit}²"
         if depth is not None:
-            if depth <= 0:
+            if not math.isfinite(depth) or depth <= 0:
                 raise ValueError("depth must be positive")
             v, kind, txt = v * depth, "volume", f"{v * depth:.2f} {sc.unit}³"
         a = self._page(pno).add_polygon_annot(self._tus(pno, pts))
@@ -956,7 +1091,7 @@ class Document(SheetOps, PageOps):
         for c in cutouts:
             ca = self._page(pno).add_polygon_annot(self._tus(pno, c))
             self._finish(ca, (0.5, 0.5, 0.5), 1, "Cutout", fill=(1, 1, 1), opacity=0.8)
-            self.doc.xref_set_key(ca.xref, PARENT_KEY, str(a.xref))
+            self.doc.xref_set_key(ca.xref, PARENT_KEY, f"{a.xref} 0 R")
         if label:
             self._label(pno, self._centroid(pts), txt, color, a)
         return a, v
@@ -1031,9 +1166,10 @@ class Document(SheetOps, PageOps):
         return a
 
     # --- querying / editing ---
-    def markups(self, include_children=False):
+    def markups(self, include_children=False, *, page_no=None):
         out = []
-        for pno, page in enumerate(self.doc):
+        pages = enumerate(self.doc) if page_no is None else [(page_no, self._page(page_no))]
+        for pno, page in pages:
             for a in page.annots() or []:
                 if a.type[1] in ("Popup", "Link", "Widget"):
                     continue
@@ -1045,7 +1181,11 @@ class Document(SheetOps, PageOps):
     def markup_at(self, pno, point, tol=4):
         """Topmost markup on page whose bounds contain the point (for selection)."""
         pt = fitz.Point(point)
-        hits = [m for m in self.markups() if m.page_no == pno and (m.rect + (-tol, -tol, tol, tol)).contains(pt)]
+        hits = [m for m in self.markups(page_no=pno) if (m.rect + (-tol, -tol, tol, tol)).contains(pt)]
+        # Space boundaries often enclose the whole drawing. Prefer the markup inside.
+        for m in reversed(hits):
+            if not _xget(self.doc, m.xref, 'OR_Space'):
+                return m
         return hits[-1] if hits else None
 
     @_mutates
@@ -1057,19 +1197,19 @@ class Document(SheetOps, PageOps):
                 markup._page.delete_annot(a)
         markup._page.delete_annot(markup.annot)
 
-    def takeoff(self):
+    def takeoff(self, markups=None):
         """{(kind, unit): total} over all measurement markups."""
         totals: dict = {}
-        for m in self.markups():
+        for m in self.markups() if markups is None else markups:
             r = m.measurement()
             if r:
                 totals[(r[0], r[2])] = totals.get((r[0], r[2]), 0.0) + r[1]
         return totals
 
-    def takeoff_by_subject(self):
+    def takeoff_by_subject(self, markups=None):
         """{(subject, kind, unit): (count_of_items, total)} — a measurement summary."""
         out: dict = {}
-        for m in self.markups():
+        for m in self.markups() if markups is None else markups:
             r = m.measurement()
             if r:
                 n, t = out.get((m.subject, r[0], r[2]), (0, 0.0))
@@ -1077,13 +1217,14 @@ class Document(SheetOps, PageOps):
         return out
 
     def export_csv(self, path):
+        from .takeoff_model import values
         with open(path, "w", newline="") as f:
             w = csv.writer(f)
             w.writerow(["page", "type", "subject", "author", "status", "comment", "replies", "measure", "value", "unit"]
                        + [c["name"] for c in self.columns])
             for m in self.markups():
                 r = m.measurement()
-                cv = m.custom()
+                cv = values(m)
                 w.writerow([m.page_no + 1, m.kind, m.subject, m.author, m.status, m.comment,
                             " | ".join(f"{a}: {t}" for a, t in m.replies()),
                             r[0] if r else "", f"{r[1]:.4f}" if r else "", r[2] if r else ""]
@@ -1101,6 +1242,8 @@ class Document(SheetOps, PageOps):
 
     def save(self, path=None, **opts):
         """Save (to `path`, or in place). A document opened with a password stays encrypted with it."""
+        from .takeoff_model import render_legends
+        render_legends(self)
         self._store_scales()
         path = path or self.path
         if path is None:
@@ -1115,12 +1258,14 @@ class Document(SheetOps, PageOps):
             self.doc.close()
             os.replace(tmp, path)
             self.doc = self._open(path)
+            self._loaded_path = path
             if self.doc.needs_pass and not self.doc.authenticate(self._password or kw.get("user_pw", "")):
                 raise PermissionError("saved file is encrypted; reopen with its password")
         else:
             self.doc.save(path, **kw)
             self.path = path
         self.modified = False
+        self._prior_scales = None
 
 
 def _today() -> str:

@@ -4,16 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openrevu"
-version = "0.4.0"
+version = "0.5.0"
 description = "Free PDF markup, measurement/takeoff and review tool (an open-source alternative to Bluebeam Revu)"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "AGPL-3.0-or-later" }
-dependencies = ["pymupdf>=1.24.3", "PyQt5>=5.15", "numpy"]
+dependencies = ["pymupdf==1.26.5", "PyQt5>=5.15", "numpy", "cryptography>=42"]
 
 [project.optional-dependencies]
 sign = ["pyhanko>=0.25"]
-fill = ["numpy", "scipy"]
+fill = ["numpy", "scipy", "pyhanko>=0.25"]
 ocr = []  # needs the system tesseract binary
 test = ["pytest", "pyhanko>=0.25", "cryptography", "numpy", "scipy"]
 
