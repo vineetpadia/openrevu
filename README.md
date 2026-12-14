@@ -2,23 +2,39 @@
 
 **Open-source PDF markup, takeoff and review for construction drawings.** Measure a plan, price materials and labor, compare revisions, or review a sheet with a colleague. OpenRevu runs locally on Windows, macOS and Linux. No account or subscription required.
 
-[Download v0.5.0](#download) · [Try the sample plan](#try-the-sample-plan) · [User guide](docs/guide.md) · [Report an issue](https://github.com/vineetpadia/openrevu/issues)
+[Download v0.6.0](#download) · [Try the sample plan](#try-the-sample-plan) · [User guide](docs/guide.md) · [Report an issue](https://github.com/vineetpadia/openrevu/issues)
 
 ![Riverbend floor plan in OpenRevu with three color-coded rooms, a revision cloud, 676 square feet of carpet tile, 52 feet of trim and three doors](docs/main-window.png)
 
 ## Download
 
-Choose one **v0.5.0** desktop package. Python is included.
+Choose one **v0.6.0** desktop package. Python is included.
 
 | Platform | Download | Install |
 | --- | --- | --- |
-| Windows x64 | [Windows Setup](https://github.com/vineetpadia/openrevu/releases/download/v0.5.0/OpenRevu-0.5.0-Windows-Setup.exe) | Run Setup, then open OpenRevu from the Start menu. |
-| macOS · Apple Silicon | [Mac app](https://github.com/vineetpadia/openrevu/releases/download/v0.5.0/OpenRevu-0.5.0-macOS-app.zip) | Extract the ZIP and move `OpenRevu.app` to Applications. Not for Intel Macs. |
-| Linux x86-64 | [Linux installer](https://github.com/vineetpadia/openrevu/releases/download/v0.5.0/OpenRevu-0.5.0-Linux-Install.tar.gz) | Extract into a new folder. Run `sh Install.sh` there as your normal user. Tested on Ubuntu 22.04. |
+| Windows x64 | [Windows Setup](https://github.com/vineetpadia/openrevu/releases/download/v0.6.0/OpenRevu-0.6.0-Windows-Setup.exe) | Run Setup, then open OpenRevu from the Start menu. |
+| macOS · Apple Silicon | [Mac app](https://github.com/vineetpadia/openrevu/releases/download/v0.6.0/OpenRevu-0.6.0-macOS-app.zip) | Extract the ZIP and move `OpenRevu.app` to Applications. Not for Intel Macs. |
+| Linux x86-64 | [Linux installer](https://github.com/vineetpadia/openrevu/releases/download/v0.6.0/OpenRevu-0.6.0-Linux-Install.tar.gz) | Extract into a new folder. Run `sh Install.sh` there as your normal user. Tested on Ubuntu 22.04. |
 
 Windows and macOS builds are unsigned. System policy may warn or block installation. See [all release files and checksums](https://github.com/vineetpadia/openrevu/releases/latest) or [installation and removal instructions](packaging/README.md).
 
 **Beta:** Work on copies and verify measurements before using them in a bid. See [known limits](docs/guide.md#known-limits).
+
+## New in 0.6.0
+
+- **Large sheets:** Ctrl-wheel zoom stays under the pointer. OpenRevu renders the visible detail at high zoom and prints selected pages in strips to reduce memory use.
+- **Safer saves:** Save and Save As warn before replacing an externally changed original or a PDF that appears signed. A failed replacement leaves your work open.
+- **Measurement exchange:** Import supported Revu-style scales, detail viewports, lengths and areas. Simple lengths and polygon areas can also carry standard PDF measurement data. [Compatibility limits](docs/guide.md#markup) apply.
+- **Navigation:** Use **Alt+Left** and **Alt+Right** to revisit page jumps. Choose **View → Theme → Dark** for darker controls without changing the drawing.
+
+<details>
+<summary>Preview the dark theme</summary>
+
+![OpenRevu dark theme with a full-color floor plan and filtered takeoff quantities](docs/dark-theme.png)
+
+</details>
+
+Thanks to [mdouglass95](https://github.com/mdouglass95/openrevu) for the fork contributions adapted in this version.
 
 ## Try the sample plan
 

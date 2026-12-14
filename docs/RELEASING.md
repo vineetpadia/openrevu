@@ -4,9 +4,11 @@
    Run `python packaging/check_version.py` to check that they agree.
 2. Run the tests: `pytest`. Make sure the CI run on GitHub is green.
 3. Commit and push.
-4. Make a tag and push it: `git tag v0.4.0 && git push origin v0.4.0`.
+4. Make a tag and push it, substituting the new version: `git tag v0.6.0 && git push origin v0.6.0`.
 5. The workflow `release` builds the program for Linux, Windows, and macOS, runs a self-test on each build,
-   and attaches the files to a new GitHub release. The tag must match the version, or the build stops.
+   and attaches the files to a new GitHub release. The tag must match the version, or the build stops. Do not create the release manually before this job finishes.
+6. Build the [supplementary installers](../packaging/README.md) from the same commit. Check the target CPU of each archive. For Linux, build on the oldest supported glibc and test the installed program under X11, not just the CI runner. Test the Windows Setup archive and macOS ZIP before uploading them with `gh release upload`.
+7. Verify each release asset against its GitHub SHA-256 digest. Publish a `SHA256SUMS.txt`, update the release notes and only then switch the README links to the new version.
 
 To test the build without making a release, open the **Actions** tab, pick **release**, and press **Run workflow**.
 The files stay as artifacts of that run.
