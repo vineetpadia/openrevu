@@ -2,25 +2,34 @@
 
 **Open-source PDF markup, takeoff and review for construction drawings.** Measure a plan, price materials and labor, compare revisions, or review a sheet with a colleague. OpenRevu runs locally on Windows, macOS and Linux. No account or subscription required.
 
-[Download v0.6.0](#download) · [Try the sample plan](#try-the-sample-plan) · [User guide](docs/guide.md) · [Report an issue](https://github.com/vineetpadia/openrevu/issues)
+[Download v1.0.0](#download) · [Try the sample plan](#try-the-sample-plan) · [User guide](docs/guide.md) · [Report an issue](https://github.com/vineetpadia/openrevu/issues)
 
 ![Riverbend floor plan in OpenRevu with three color-coded rooms, a revision cloud, 676 square feet of carpet tile, 52 feet of trim and three doors](docs/main-window.png)
 
 ## Download
 
-Choose one **v0.6.0** desktop package. Python is included.
+Choose one **v1.0.0** desktop package. Python is included.
 
 | Platform | Download | Install |
 | --- | --- | --- |
-| Windows x64 | [Windows Setup](https://github.com/vineetpadia/openrevu/releases/download/v0.6.0/OpenRevu-0.6.0-Windows-Setup.exe) | Run Setup, then open OpenRevu from the Start menu. |
-| macOS · Apple Silicon | [Mac app](https://github.com/vineetpadia/openrevu/releases/download/v0.6.0/OpenRevu-0.6.0-macOS-app.zip) | Extract the ZIP and move `OpenRevu.app` to Applications. Not for Intel Macs. |
-| Linux x86-64 | [Linux installer](https://github.com/vineetpadia/openrevu/releases/download/v0.6.0/OpenRevu-0.6.0-Linux-Install.tar.gz) | Extract into a new folder. Run `sh Install.sh` there as your normal user. Tested on Ubuntu 22.04. |
+| Windows x64 | [Windows Setup](https://github.com/vineetpadia/openrevu/releases/download/v1.0.0/OpenRevu-1.0.0-Windows-Setup.exe) | Run Setup, then open OpenRevu from the Start menu. |
+| macOS · Apple Silicon | [Mac app](https://github.com/vineetpadia/openrevu/releases/download/v1.0.0/OpenRevu-1.0.0-macOS-app.zip) | Extract the ZIP and move `OpenRevu.app` to Applications. Not for Intel Macs. |
+| Linux x86-64 | [Linux installer](https://github.com/vineetpadia/openrevu/releases/download/v1.0.0/OpenRevu-1.0.0-Linux-Install.tar.gz) | Extract into a new folder. Run `sh Install.sh` there as your normal user. Tested on Ubuntu 22.04. |
 
 Windows and macOS builds are unsigned. System policy may warn or block installation. See [all release files and checksums](https://github.com/vineetpadia/openrevu/releases/latest) or [installation and removal instructions](packaging/README.md).
 
-**Beta:** Work on copies and verify measurements before using them in a bid. See [known limits](docs/guide.md#known-limits).
+**Before bidding:** Work on copies and verify measurements before using them in a bid. See [known limits](docs/guide.md#known-limits).
 
-## New in 0.6.0
+## New in 1.0
+
+- **Scale setup:** Pick an architectural, engineering or metric preset for selected pages. Edit detail viewports and see which sheets still need calibration.
+- **Estimating:** Add material waste, check unpriced items and compare costs by room or subject. Export editable quantities and rates to a formula-linked Excel workbook.
+- **Project tools:** Archive and restore revisions, batch slip-sheet sets and add internal sheet hyperlinks. Preview the changes before writing to a new folder.
+- **Markup:** Right-click to change line patterns, endpoints or text size. Place a stamp with the current author, date and page number.
+- **Workspaces:** Switch between Reading, Review and Estimating or save your own panel layout under **View → Workspace**.
+- **Group review (beta):** Invite up to seven guests without a cloud account. Everyone must use the new review protocol.
+
+### Drawing essentials
 
 - **Large sheets:** Ctrl-wheel zoom stays under the pointer. OpenRevu renders the visible detail at high zoom and prints selected pages in strips to reduce memory use.
 - **Safer saves:** Save and Save As warn before replacing an externally changed original or a PDF that appears signed. A failed replacement leaves your work open.
@@ -34,7 +43,7 @@ Windows and macOS builds are unsigned. System policy may warn or block installat
 
 </details>
 
-Thanks to [mdouglass95](https://github.com/mdouglass95/openrevu) for the fork contributions adapted in this version.
+Thanks to [mdouglass95](https://github.com/mdouglass95/openrevu) for the fork contributions adapted in 0.6.
 
 ## Try the sample plan
 
@@ -45,7 +54,7 @@ Thanks to [mdouglass95](https://github.com/mdouglass95/openrevu) for the fork co
 3. **Price the work.** Open **Measure → Takeoff & estimates → Assemblies**. Name an assembly `Floor finishes`, choose `Carpet tile`, and enter **$3.50** for material and **$1.25** for labor per square foot. Save it. Room 101 should total **$988**.
 4. **Count fixtures.** On E-101, choose **Measure → Find and count symbols**. Draw a tight box around one rectangular light, search the current page and review the matches before placing counts. There are **18 lights** to find.
 
-The example below adds the other two rooms, trim and doors. Use **Spaces & legends** to assign room names and place a live summary on the sheet, or **Export CSV** for a spreadsheet.
+The example below adds the other two rooms, trim and doors. Use **Spaces & legends** to assign room names and place a live summary on the sheet, or choose **Excel** for a workbook with Summary, Takeoff and Rates sheets. Workbook changes do not sync back to the PDF.
 
 ![Takeoff workspace with itemized materials and labor for three rooms, base trim and doors, totaling $4,638](docs/takeoff.png)
 
@@ -61,9 +70,9 @@ For a change report, use **Document → Compare with another PDF**. Match sheets
 
 ![Project browser showing floor, furniture and lighting plans for two revisions, with a Latest only filter](docs/projects.png)
 
-## Review with a colleague
+## Review with a team
 
-**File → Peer review** connects two computers directly over a trusted LAN or VPN. Both reviewers open identical saved copies of the same PDF. The host starts the review and shares the invitation privately. The second reviewer chooses **Join with an invitation**.
+**File → Peer review** connects up to eight computers on a trusted LAN or VPN. Everyone opens identical saved copies of the same PDF. The host starts the review, shares the invitation privately and relays edits while connected. Guests choose **Join with an invitation**.
 
 ![Peer review dialog ready to accept an invitation](docs/peer-review.png)
 
