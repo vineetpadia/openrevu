@@ -95,6 +95,16 @@ The window follows the Revu workflow.
 
 Point to an icon to see its name and shortcut.
 
+## Working with large drawings
+
+Choose **View → Theme → Dark** or **Light**. OpenRevu remembers the choice without changing the PDF or its print colors. Use **Ctrl + mouse wheel** to zoom around the pointer. At high zoom the full page stays visible as a preview while the detailed area sharpens after you stop scrolling.
+
+Use **View → Back** and **Forward** (Alt+Left / Alt+Right) to revisit page jumps with the previous zoom and scroll position. Each tab has its own history; reloading the drawing clears it.
+
+![Dark interface with the same Riverbend sheet and a filtered Markups List](dark-theme.png)
+
+**File → Print** fits the selected sheets to the printable area. Choose the current page, a page range or all pages. The app renders in strips to limit memory use. Fit-to-paper output is not a guaranteed scale print.
+
 ## Drawing and takeoff shortcuts
 
 The main toolbar stays focused on drawing. These tools appear in menus or when you select a markup:
@@ -195,7 +205,7 @@ The walls must form a closed shape. If there is a gap, OpenRevu shows an error.
 
 A markup is a standard PDF annotation. Other PDF viewers can show it.
 OpenRevu stores its own data (measurement values, scales, and review status) in custom keys.
-Other viewers ignore these keys.
+Other viewers may ignore these keys. OpenRevu also reads supported rectilinear PDF page and detail scales, lengths and polygon areas from Revu-style PDFs. It writes standard measurement data for simple lengths and polygon areas where possible. OpenRevu’s own settings take precedence after saving. Existing third-party dictionaries are preserved rather than replaced, so recalibration may not appear in another reader. Check a known dimension after exchanging files. Do not rely on standard export for cutouts, volume, counts, geospatial or unequal-axis scales.
 
 ### Edit
 
@@ -316,7 +326,9 @@ It lists the tools that it cannot read (for example stamps), with the reason.
 > community, and the tests use files built to match that description. It has not been checked against files
 > from every Bluebeam version. If an import fails on a real file, please open an issue.
 
-### Autosave and recovery
+### Saving and recovery
+
+Save and Save As check for changes to the original and warn about targets that appear digitally signed. Choose **Save As** with a new name to preserve the original. Rewriting a signed file invalidates signatures; the warning is not cryptographic verification. Normal saves preserve the existing encryption and permission settings. Separately generated reports and extracts cannot inherit passwords you have not supplied. Use a separate destination for exports.
 
 OpenRevu saves a copy of each document that has unsaved changes every minute. If the program closes
 unexpectedly, it offers to restore these documents the next time you start it. A copy of a
@@ -398,6 +410,8 @@ Run `pytest` before you send a change. Add a test for each fix or new function.
 After an editable installation, run `python docs/make_screenshots.py` from the repository root to rebuild the screenshots and the [Riverbend sample](riverbend.pdf). The script uses offscreen Qt widgets and temporary settings.
 
 ## Credits
+
+The PDF scale and viewport support, printing, large-sheet zoom, file safety and view controls incorporate or adapt work from [mdouglass95’s OpenRevu fork](https://github.com/mdouglass95/openrevu/tree/7fe0e47), under the project’s AGPL license.
 
 The icons come from [Lucide](https://lucide.dev) (ISC licence). The licence text is in `openrevu/icons_svg/LICENSE-lucide.txt`.
 

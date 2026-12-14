@@ -15,6 +15,8 @@ from typing import BinaryIO
 import pymupdf as fitz  # PyMuPDF
 
 from ._util import mutates as _mutates, undo_step
+from . import pdfmeasure
+from .filesafety import FileChangedError, PasswordRequired, fingerprint, staged_save
 from .pages import PageOps
 from .sheets import SheetOps
 
@@ -159,6 +161,15 @@ def _xget(doc, xref, key):
     return None if t == "null" else v
 
 
+def _pdf_scale(pair):
+    if pair:
+        try:
+            return Scale(*pair)
+        except ValueError:
+            pass
+    return None
+
+
 class Markup:
     """A PDF annotation plus OpenRevu metadata (measurement, status, replies)."""
 
@@ -210,10 +221,25 @@ class Markup:
     def measurement(self):
         """(kind, value, unit) if this is a measurement markup, else None."""
         v = _xget(self.d.doc, self.xref, MEASURE_KEY)
-        if not v:
+        if v:  # Keep OpenRevu's recorded value until the user explicitly recalculates.
+            kind, val, unit = v.split(":", 2)
+            return kind, float(val), unit
+        doc = self.d.doc
+        kind = pdfmeasure.intent(doc, self.xref, self.kind)
+        if not kind:
             return None
-        kind, val, unit = v.split(":", 2)
-        return kind, float(val), unit
+        pts = self.points()
+        if len(pts) < (3 if kind == 'area' else 2):
+            return None
+        if _xget(doc, self.xref, 'Measure') is not None:
+            sc = _pdf_scale(pdfmeasure.measure(doc, pdfmeasure.key(doc, self.xref, 'Measure')))
+            if sc is None:  # Never substitute another scale for an unsupported format.
+                return None
+        else:
+            sc = self.d.scale_at(self.page_no, pts)
+            if sc == Scale() and self.page_no not in self.d.page_scales:
+                return None
+        return kind, sc.area(pts) if kind == 'area' else sc.length(pts), sc.unit
 
     def custom(self) -> dict:
         """Values of the custom columns that are set on this markup."""
@@ -380,9 +406,11 @@ class Markup:
         k, val, unit = self.measurement()
         self._redraw_label(k, val, unit)
 
-    def _remeasure(self, kind, children=None):
+    def _remeasure(self, kind, children=None, *, recalibrate=False):
         """After resizing or recalibrating, update value, unit and label together from geometry."""
         d, pno = self.d, self.page_no
+        if not recalibrate and not _xget(d.doc, self.xref, MEASURE_KEY):
+            return  # imported measurements use live geometry and their own scale
         if children is None:
             children = self._children_markups()
         if self.kind == "Circle":
@@ -416,6 +444,8 @@ class Markup:
                     val *= depth
         unit = "deg" if kind == "angle" else sc.unit
         d.doc.xref_set_key(self.xref, MEASURE_KEY, f"({kind}:{val:.10g}:{unit})")
+        if kind in ('area', 'length') and pdfmeasure.intent(d.doc, self.xref, self.kind) == kind:
+            pdfmeasure.mark_measurement(d.doc, self.xref, self.kind, kind, unit, sc.unit_per_pt)
         self._redraw_label(kind, val, unit, children)
 
     def _apply(self, new_u: fitz.Rect, children=True):
@@ -499,11 +529,25 @@ class Document(SheetOps, PageOps):
 
     def __init__(self, path: str | None = None, password: str | None = None):
         self.doc = self._open(path) if path else fitz.open()
-        encrypted = bool(self.doc.needs_pass)
-        if encrypted and not (password and self.doc.authenticate(password)):
-            raise PermissionError("password required or incorrect")
-        self.path = self._loaded_path = path
-        self._password = password if encrypted else None  # re-applied on save so protection is never silently dropped
+        self.path = self._loaded_path = os.fspath(path) if path else None
+        self.suggested_path = None
+        self._disk, self.signed = fingerprint(self.doc.stream) if path else (None, False)
+        # Encrypt/P is present even when the PDF opens with an empty user password.
+        kind, value = self.doc.xref_get_key(-1, 'Encrypt/P')
+        self._permissions = int(value) if kind == 'int' else None
+        self._encrypt = self.doc.xref_get_key(-1, 'Encrypt')
+        required = bool(self.doc.needs_pass)
+        auth = self.doc.authenticate(password) if password and (required or self._permissions is not None) else 0
+        if required and not auth:
+            self.doc.close()
+            raise PasswordRequired("password required or incorrect")
+        if (required or self._encrypt[0] != 'null') and self._permissions is None:
+            self.doc.close()
+            raise ValueError('Cannot safely preserve this PDF’s encryption permissions.')
+        self._password = password if required else None
+        self._owner_pw = password if auth & 4 else None
+        self._owner_only = required and auth == 4
+        self.credential_notice = ''
         self.author = getpass.getuser()
         self._depth = 0
         self.generation = 0
@@ -536,6 +580,7 @@ class Document(SheetOps, PageOps):
     def _invalidate_pages(self):
         """Call after anything that renumbers/replaces pages or reopens the document."""
         self._pcache = {}
+        self._vp_state = None
         self._prior_scales = None
         self.revision += 1
         self.generation += 1
@@ -614,12 +659,19 @@ class Document(SheetOps, PageOps):
             data = data.read()
         # Don't abandon the current PDF if reading a spill or authenticating fails.
         replacement = fitz.open("pdf", data)
-        if replacement.needs_pass and not replacement.authenticate(self._password or ""):
+        credential = self._owner_pw or self._password
+        if (replacement.needs_pass or credential) and not replacement.authenticate(credential or ""):
             replacement.close()
             raise PermissionError("cannot unlock undo snapshot")
         self._invalidate_pages()
         self.doc.close()
         self.doc = replacement
+        encryption = replacement.xref_get_key(-1, 'Encrypt')
+        if self._permissions is not None and self._encrypt != encryption and (self._owner_only or not self._owner_pw):
+            unknown = 'user' if self._owner_only else 'owner'
+            self.credential_notice = (f'This snapshot was re-encrypted. The original {unknown} password '
+                                      'may no longer work. PDF permission flags are preserved.')
+        self._encrypt = encryption
         self.default_scale, self.page_scales = self._load_scales()
 
     def _restore(self, source, destination):
@@ -646,42 +698,84 @@ class Document(SheetOps, PageOps):
         self._store_scales()
         return self._dump()
 
-    def _encryption_kwargs(self) -> dict:
-        """Arguments that protect a file written from this document, if the document was opened with a password.
-        Every file that OpenRevu derives from a protected document (copies, extracts, reports) uses them."""
-        if not self._password:
+    def _encryption_kwargs(self, *, same_document=False) -> dict:
+        """Keep the original encryption dictionary when possible. A separately built PDF
+        cannot inherit unknown credentials: generate those independently, never derive
+        an owner password from the user password or publish it as a user password.
+        """
+        import secrets
+        if self._permissions is None:
             return {}
-        return dict(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=self._password, owner_pw=self._password + "-owner",
-                    permissions=-1)
+        if same_document:
+            # MuPDF's plaintext/derived exports can remove or replace the live
+            # trailer entry while leaving the original cipher active. KEEP must
+            # pair it with its own encryption dictionary or the output is corrupt.
+            if self.doc.xref_get_key(-1, 'Encrypt') != self._encrypt:
+                self.doc.xref_set_key(-1, 'Encrypt', self._encrypt[1])
+            return dict(encryption=fitz.PDF_ENCRYPT_KEEP)
+        user = secrets.token_urlsafe(24) if self._owner_only else self._password or ''
+        return dict(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=user,
+                    owner_pw=self._owner_pw or secrets.token_urlsafe(24), permissions=self._permissions)
 
     def _dump(self) -> bytes:
         """Serialize for the undo history; protected documents never leave plaintext copies in memory."""
-        return self.doc.tobytes(**self._encryption_kwargs())
+        return self.doc.tobytes(**self._encryption_kwargs(same_document=True))
 
     # --- scales (default + per page), persisted in PDF keywords ---
     def _load_scales(self):
-        self.viewports = []
-        self.columns = []
-        kw = (self.doc.metadata or {}).get("keywords") or ""
+        self._vp_state = None
+        default, pages, self.viewports, self.unit_style, self.fraction, self.columns = self._read_scales(self.doc)
+        return default, pages
+
+    @staticmethod
+    def _read_scales(doc):
+        default, pages, details = Scale(), {}, []
+        style, fraction, columns = 'decimal', 16, []
+        legacy_default = False
+        kw = (doc.metadata or {}).get("keywords") or ""
         for part in kw.split(";"):
             if part.startswith(TAG + "-scales="):
                 try:
                     d = json.loads(part.split("=", 1)[1])
-                    self.viewports = [(int(v["page"]), fitz.Rect(v["rect"]), Scale.from_dict(v["scale"]))
-                                      for v in d.get("viewports", [])]
-                    self.unit_style, self.fraction = d.get("style", "decimal"), int(d.get("fraction", 16))
-                    self.columns = list(d.get("columns", []))
-                    return Scale.from_dict(d["default"]), {int(k): Scale.from_dict(v) for k, v in d["pages"].items()}
-                except (ValueError, KeyError, TypeError):
-                    pass
-        return Scale(), {}
+                    details = [(int(v['page']), fitz.Rect(v['rect']), Scale.from_dict(v['scale']))
+                               for v in d.get('viewports', [])]
+                    style, fraction = d.get('style', 'decimal'), int(d.get('fraction', 16))
+                    columns = list(d.get('columns', []))
+                    default = Scale.from_dict(d['default'])
+                    pages = {int(k): Scale.from_dict(v) for k, v in d.get('pages', {}).items()}
+                    # Legacy OpenRevu kept page overrides here. The fork instead
+                    # stores them only in /VP, even when the default is calibrated.
+                    legacy_default = 'pages' in d and default != Scale()
+                    if d.get('vpImported'):  # do not resurrect a removed viewport on undo or reopen
+                        return default, pages, details, style, fraction, columns
+                    break
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                    continue
+        # Revu page scales use an unnamed visual-page box at (0,0); detail
+        # boxes are in PDF user space. Also accept an ordinary full-page box.
+        native = {p for p, _, _ in details}
+        for p in range(len(doc)):
+            for bbox, pair, marked, named in pdfmeasure.page_viewports(doc, p):
+                sc = _pdf_scale(pair)
+                if sc is None:
+                    continue
+                pg = doc[p]
+                r = bbox * pdfmeasure.pdf_to_visual(pg)
+                if not named and (r.contains(pg.rect) or max(abs(a - b) for a, b in zip(bbox, pg.rect)) < .01):
+                    inherits = marked and sc.unit == default.unit and math.isclose(
+                        sc.unit_per_pt, default.unit_per_pt, rel_tol=1e-6)
+                    if not legacy_default and not inherits:
+                        pages.setdefault(p, sc)
+                elif p not in native:
+                    details.append((p, r, sc))
+        return default, pages, details, style, fraction, columns
 
     def _settings_blob(self, pages=None) -> dict:
         """The document settings that are stored in the PDF. With `pages` (a list of page indexes), only those pages
         are kept, renumbered 0, 1, 2... (used when pages are written to a new file)."""
         keep = {p: i for i, p in enumerate(pages)} if pages is not None else None
         remap = (lambda p: p) if keep is None else (lambda p: keep[p])
-        return {"default": self.default_scale.to_dict(),
+        return {"default": self.default_scale.to_dict(), "vpImported": True,
                 "pages": {str(remap(k)): v.to_dict() for k, v in self.page_scales.items() if keep is None or k in keep},
                 "viewports": [{"page": remap(p), "rect": list(r), "scale": sc.to_dict()} for p, r, sc in self.viewports
                               if keep is None or p in keep],
@@ -694,6 +788,26 @@ class Document(SheetOps, PageOps):
         kw.append(f"{TAG}-scales={json.dumps(self._settings_blob(pages))}")
         md["keywords"] = ";".join(kw)
         target.set_metadata(md)
+        # Undo checkpoints also write settings. Don't reload every page on each pen stroke.
+        state = repr((len(target), self.default_scale, self.page_scales, self.viewports))
+        if target is self.doc and self._vp_state == state:
+            return
+        by_page = {}
+        for p, rect, sc in self.viewports:
+            by_page.setdefault(p, []).append((rect, sc))
+        for i, p in enumerate(range(len(target)) if pages is None else pages):
+            default = p not in self.page_scales
+            sc = self.scale_for(p)
+            page = None
+            if not default or sc != Scale():
+                page = (target[i].rect, (sc.unit, sc.unit_per_pt), default, False)
+            details = []
+            if p in by_page:
+                inv = ~pdfmeasure.pdf_to_visual(target[i])
+                details = [(r * inv, (s.unit, s.unit_per_pt), False, True) for r, s in by_page[p]]
+            pdfmeasure.set_page_viewports(target, i, page, details)
+        if target is self.doc:
+            self._vp_state = state
 
     def _store_scales(self):
         self._write_settings(self.doc)
@@ -793,7 +907,7 @@ class Document(SheetOps, PageOps):
                 if parent:
                     key = parent.removesuffix(" 0 R")  # also accept legacy bare xrefs
                     children.setdefault(key, []).append(Markup(a, pno, page, self))
-                elif _xget(self.doc, a.xref, MEASURE_KEY) and not _xget(self.doc, a.xref, "IRT"):
+                elif (_xget(self.doc, a.xref, MEASURE_KEY) or _xget(self.doc, a.xref, 'IT')) and not _xget(self.doc, a.xref, 'IRT'):
                     parents.append(Markup(a, pno, page, self))
             for m in parents:
                 yield m, children.get(str(m.xref), ())
@@ -821,7 +935,7 @@ class Document(SheetOps, PageOps):
                     center = fitz.Point(self._centroid(pts))
                     if self._scale_at(m.page_no, center, *prior) == self.scale_at(m.page_no, pts):
                         continue  # another viewport or page override still controls this markup
-                m._remeasure(measure[0], children)
+                m._remeasure(measure[0], children, recalibrate=True)
                 count += 1
             return count
 
@@ -1055,6 +1169,7 @@ class Document(SheetOps, PageOps):
         up = self._tus(pno, pts)
         a = pg.add_polyline_annot(up) if len(pts) > 2 else pg.add_line_annot(*up)
         self._finish(a, color, 1.5, subject, measure=f"length:{v:.10g}:{sc.unit}")
+        pdfmeasure.mark_measurement(self.doc, a.xref, a.type[1], 'length', sc.unit, sc.unit_per_pt)
         if label:
             mid = pts[len(pts) // 2] if len(pts) > 2 else self._centroid(pts)
             self._label(pno, mid, self.fmt("length", v, sc.unit), color, a)
@@ -1088,6 +1203,8 @@ class Document(SheetOps, PageOps):
         self._finish(a, color, 1.5, subject, fill=color, opacity=0.25, measure=f"{kind}:{v:.10g}:{unit}")
         if depth is not None:
             self.doc.xref_set_key(a.xref, DEPTH_KEY, repr(float(depth)))
+        elif not cutouts:
+            pdfmeasure.mark_measurement(self.doc, a.xref, 'Polygon', 'area', sc.unit, sc.unit_per_pt)
         for c in cutouts:
             ca = self._page(pno).add_polygon_annot(self._tus(pno, c))
             self._finish(ca, (0.5, 0.5, 0.5), 1, "Cutout", fill=(1, 1, 1), opacity=0.8)
@@ -1217,8 +1334,8 @@ class Document(SheetOps, PageOps):
         return out
 
     def export_csv(self, path):
-        from .takeoff_model import values
-        with open(path, "w", newline="") as f:
+        from .takeoff_model import unit_text, values
+        with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["page", "type", "subject", "author", "status", "comment", "replies", "measure", "value", "unit"]
                        + [c["name"] for c in self.columns])
@@ -1227,43 +1344,64 @@ class Document(SheetOps, PageOps):
                 cv = values(m)
                 w.writerow([m.page_no + 1, m.kind, m.subject, m.author, m.status, m.comment,
                             " | ".join(f"{a}: {t}" for a, t in m.replies()),
-                            r[0] if r else "", f"{r[1]:.4f}" if r else "", r[2] if r else ""]
+                            r[0] if r else "", f"{r[1]:.4f}" if r else "", unit_text(r[0], r[2]) if r else ""]
                            + [cv.get(c["name"], "") for c in self.columns])
 
     def export_summary_csv(self, path):
-        with open(path, "w", newline="") as f:
+        from .takeoff_model import unit_text
+        with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["subject", "measure", "items", "total", "unit"])
             for (s, k, u), (n, t) in sorted(self.takeoff_by_subject().items()):
-                w.writerow([s, k, n, f"{t:.4f}", u])
+                w.writerow([s, k, n, f"{t:.4f}", unit_text(k, u)])
 
     def render(self, pno, zoom=1.0, clip=None) -> fitz.Pixmap:
         return self._page(pno).get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=True, clip=clip)
 
-    def save(self, path=None, **opts):
-        """Save (to `path`, or in place). A document opened with a password stays encrypted with it."""
+    def save(self, path=None, *, force=False, **opts):
+        """Atomically save, preserving encryption. Changed, missing or signed targets raise
+        FileChangedError. Pass that exception as force to approve only that version, or
+        force=True to deliberately replace the current version without a prompt.
+        """
         from .takeoff_model import render_legends
-        render_legends(self)
-        self._store_scales()
         path = path or self.path
         if path is None:
             raise ValueError("no path")
-        kw = {"garbage": 3, "deflate": True, **opts}
-        if "encryption" not in kw:
-            kw.update(self._encryption_kwargs())
-        if path == self.path:
-            tmp = path + ".tmp"
-            self.doc.save(tmp, **kw)
-            self._invalidate_pages()
-            self.doc.close()
-            os.replace(tmp, path)
-            self.doc = self._open(path)
-            self._loaded_path = path
-            if self.doc.needs_pass and not self.doc.authenticate(self._password or kw.get("user_pw", "")):
-                raise PermissionError("saved file is encrypted; reopen with its password")
-        else:
-            self.doc.save(path, **kw)
-            self.path = path
+        path = os.fspath(path)
+        credential = self._owner_pw or self._password
+        changing = 'encryption' in opts and opts['encryption'] != fitz.PDF_ENCRYPT_KEEP
+        replacement = None
+        try:
+            with staged_save(path, self.path or self.suggested_path, self._disk, force, self.credential_notice) as tmp:
+                render_legends(self)
+                self._store_scales()
+                keep = self._encryption_kwargs(same_document=True)
+                kw = {"garbage": 3, "deflate": True, **keep, **opts}
+                # Garbage collection renumbers xrefs even if replace subsequently fails.
+                # Compact a disposable copy, not the PDF that backs the live canvas.
+                with fitz.open('pdf', self.doc.tobytes(**keep)) as work:
+                    if work.needs_pass and not work.authenticate(credential or ''):
+                        raise PermissionError('Cannot unlock temporary PDF.')
+                    work.save(tmp, **kw)
+                replacement = Document(tmp, (kw.get('user_pw') or kw.get('owner_pw')) if changing else credential)
+                if not changing and (replacement._permissions != self._permissions or
+                                     bool(replacement._password) != bool(self._password)):
+                    raise PermissionError('Cannot preserve PDF encryption and permissions; original not replaced.')
+        except Exception:
+            if replacement is not None:
+                replacement.doc.close()
+            raise
+        self._invalidate_pages()
+        self.doc.close()
+        self.doc = replacement.doc
+        self.path = self._loaded_path = path
+        self._disk, self.signed = replacement._disk, replacement.signed
+        self._encrypt = replacement._encrypt
+        self.credential_notice = ''
+        if changing:
+            self.clear_history()
+            self._password, self._owner_pw = replacement._password, replacement._owner_pw
+            self._permissions, self._owner_only = replacement._permissions, replacement._owner_only
         self.modified = False
         self._prior_scales = None
 

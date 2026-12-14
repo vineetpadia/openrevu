@@ -10,10 +10,11 @@ import pymupdf as fitz  # PyMuPDF
 from PyQt5 import QtCore, QtGui, QtWidgets as W
 
 from . import __version__
-from .canvas import Canvas
+from .appearance import HistoryCanvas as Canvas, install, prepare, tool_icon
 from .core import STATUSES, Document
 from .gui_ops import ERRORS, DocumentOps, parse_pages  # noqa: F401  (parse_pages re-exported)
-from .icons import tool_icon
+from .printing import chosen_pages, print_document
+from .filesafety import same_file
 from . import recovery, takeoff
 from .reference import toggle_reference
 from .projects import open_project
@@ -176,6 +177,7 @@ class Main(DocumentOps, W.QMainWindow):
         self.resize(1480, 920)
         self.setStyleSheet(STYLE)
         self.prefs = prefs or Prefs()
+        prepare(self.prefs)
         self.clipboard: dict | None = None
         self.chest = ToolChest()
         self.color = (1.0, 0.0, 0.0)
@@ -243,6 +245,7 @@ class Main(DocumentOps, W.QMainWindow):
 
     def offer_recovery(self) -> int:
         """After a crash: offer to restore the documents that had unsaved changes. Returns how many were restored."""
+        from .filesafety import PasswordRequired
         own = {self.tabs.widget(i).doc.recovery_id for i in range(self.tabs.count()) if isinstance(self.tabs.widget(i), Canvas)}
         found = recovery.entries(own)
         if not found:
@@ -269,7 +272,7 @@ class Main(DocumentOps, W.QMainWindow):
                 try:
                     d = Document(m["file"], pw)
                     break
-                except PermissionError:
+                except PasswordRequired:
                     pw, ok = W.QInputDialog.getText(self, "Password", f"Password for {m['title']}:", W.QLineEdit.Password)
                     if not ok:
                         d = None
@@ -283,6 +286,9 @@ class Main(DocumentOps, W.QMainWindow):
                 continue
             d.path = None                  # saving asks for a file name: never overwrite the snapshot or the original silently
             d.suggested_path = m.get("path")
+            d._disk = None  # no trusted baseline for the original: require confirmation
+            if d._permissions is not None:
+                d.credential_notice = 'A recovered PDF may not retain passwords that were not supplied at open.'
             d.modified = True
             self._attach(d, f"{m['title']} (recovered)")
             self.tabs.setTabText(self.tabs.currentIndex(), self._title())
@@ -547,7 +553,9 @@ class Main(DocumentOps, W.QMainWindow):
         hh.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
         hh.customContextMenuRequested.connect(self._header_menu)
         hh.setToolTip("Right-click to add or remove a column")
-        self.mk_filter.textChanged.connect(self.refresh_markups)
+        self._filter_timer = QtCore.QTimer(self, singleShot=True, interval=150)
+        self._filter_timer.timeout.connect(self.refresh_markups)
+        self.mk_filter.textChanged.connect(self._filter_changed)
         self.mk_status.currentIndexChanged.connect(self.refresh_markups)
         mkl.addWidget(self.mk_table)
         self.d_markups = self._dock("Markups List", mkw, QtCore.Qt.BottomDockWidgetArea)
@@ -677,6 +685,8 @@ class Main(DocumentOps, W.QMainWindow):
         h = mb.addMenu("&Help")
         self._act(h, "About", lambda: W.QMessageBox.about(
             self, "OpenRevu", f"OpenRevu {__version__}\nFree PDF markup, measurement, and review tool.\nAGPL-3.0-or-later."))
+
+        install(self, v)
 
     # ---------- toolbars ----------
     def _make_tool_action(self, name: str) -> W.QAction:
@@ -904,20 +914,28 @@ class Main(DocumentOps, W.QMainWindow):
             self.open(p)
 
     def open(self, path, password=None):
+        from .filesafety import PasswordRequired
+        path = os.fspath(path)
         for i in range(self.tabs.count()):
             w = self.tabs.widget(i)
-            if isinstance(w, Canvas) and w.doc.path == path:
+            if isinstance(w, Canvas) and same_file(w.doc.path, path):
                 self.tabs.setCurrentIndex(i)
                 return
-        try:
-            d = Document(path, password)
-        except PermissionError:
-            pw, ok = W.QInputDialog.getText(self, "Password", f"Password for {os.path.basename(path)}:", W.QLineEdit.Password)
-            return self.open(path, pw) if ok else None
-        except Exception as e:  # unreadable or corrupt file
-            return W.QMessageBox.critical(self, "Open failed", str(e))
+        while True:
+            try:
+                d = Document(path, password)
+                break
+            except PasswordRequired:
+                password, ok = W.QInputDialog.getText(self, "Password", f"Password for {os.path.basename(path)}:", W.QLineEdit.Password)
+                if not ok:
+                    return
+            except Exception as e:  # unreadable or corrupt file
+                return W.QMessageBox.critical(self, "Open failed", str(e))
         self.prefs.add_recent(path)
         self._attach(d, os.path.basename(path))
+        if d._permissions is not None:
+            self.statusBar().showMessage('Encrypted PDF. Separate exports may replace unknown passwords. '
+                                         'Permission flags are retained on Save, not enforced by this editor.')
 
     def _attach(self, d: Document, title):
         cv = Canvas(d)
@@ -992,42 +1010,64 @@ class Main(DocumentOps, W.QMainWindow):
             if u.toLocalFile().lower().endswith(".pdf"):
                 self.open(u.toLocalFile())
 
-    def _save(self, d: Document) -> bool:
+    def _save(self, d: Document, *, save_as=False) -> bool:
+        from .filesafety import FileChangedError
+        path = None if save_as else d.path
+        force = False
+        notice = d.credential_notice
         try:
-            if d.path:
-                d.save()
-            else:
-                p, _ = W.QFileDialog.getSaveFileName(self, "Save", getattr(d, "suggested_path", None) or "", "PDF (*.pdf)")
-                if not p:
-                    return False
-                d.save(p)
-                self.tabs.setTabText(self.tabs.currentIndex(), os.path.basename(p))
-                self.prefs.add_recent(p)
+            while True:
+                if not path:
+                    path, _ = W.QFileDialog.getSaveFileName(self, "Save As" if save_as else "Save",
+                                                            d.suggested_path or "", "PDF (*.pdf)")
+                    if not path:
+                        return False
+                    save_as = True
+                try:
+                    d.save(path, force=force)
+                    break
+                except FileChangedError as error:
+                    box = W.QMessageBox(self)
+                    box.setWindowTitle("Digitally signed PDF" if error.signed else "File changed on disk")
+                    box.setIcon(W.QMessageBox.Warning)
+                    box.setTextFormat(QtCore.Qt.PlainText)
+                    box.setText(str(error))
+                    copy = box.addButton("Save As…", W.QMessageBox.AcceptRole)
+                    overwrite = box.addButton("Save anyway" if error.signed else "Overwrite", W.QMessageBox.DestructiveRole)
+                    box.addButton("Cancel", W.QMessageBox.RejectRole)
+                    box.setDefaultButton(copy)
+                    box.exec_()
+                    if box.clickedButton() is overwrite:
+                        force = error  # approve just the version we warned about
+                    elif box.clickedButton() is copy:
+                        path, force, save_as = None, False, True
+                    else:
+                        return False
+            if save_as:
+                tab = next(i for i in range(self.tabs.count()) if getattr(self.tabs.widget(i), 'doc', None) is d)
+                self.tabs.setTabText(tab, os.path.basename(path))
+                self.prefs.add_recent(path)
         except ERRORS as e:
             W.QMessageBox.warning(self, "Save failed", str(e))
             return False
         recovery.remove(d.recovery_id)
         self._autosave_rev.pop(d.recovery_id, None)
-        self.statusBar().showMessage("Saved")
+        self.statusBar().showMessage(("Saved. " + notice) if notice else "Saved")
         return True
 
     def save(self):
         if self._need_doc():
             self.cv.select(None)  # a save renumbers objects, so drop the selection
-            self._save(self.doc)
-            self.cv.reload()
-            self._after_change()
+            if self._save(self.doc):
+                self.cv.reload()
+                self._after_change()
 
     def save_as(self):
         if self._need_doc():
-            p, _ = W.QFileDialog.getSaveFileName(self, "Save As", "", "PDF (*.pdf)")
-            if p:
-                self.cv.select(None)
-                if self._run(self.doc.save, p, msg=f"Saved {p}"):
-                    recovery.remove(self.doc.recovery_id)
-                    self._autosave_rev.pop(self.doc.recovery_id, None)
-                    self.tabs.setTabText(self.tabs.currentIndex(), os.path.basename(p))
-                    self.prefs.add_recent(p)
+            self.cv.select(None)
+            if self._save(self.doc, save_as=True):
+                self.cv.reload()
+                self._after_change()
 
     def save_encrypted(self):
         if not self._need_doc():
@@ -1063,22 +1103,34 @@ class Main(DocumentOps, W.QMainWindow):
             return
         from PyQt5 import QtPrintSupport as P
         pr = P.QPrinter(P.QPrinter.HighResolution)
-        if P.QPrintDialog(pr, self).exec_() != W.QDialog.Accepted:
+        dialog = P.QPrintDialog(pr, self)
+        dialog.setMinMax(1, self.doc.page_count)
+        dialog.setOption(P.QAbstractPrintDialog.PrintCurrentPage, True)
+        dialog.setOption(P.QAbstractPrintDialog.PrintPageRange, True)
+        if dialog.exec_() != W.QDialog.Accepted:
             return
-        painter = QtGui.QPainter(pr)
-        for i in range(self.doc.page_count):
-            if i:
-                pr.newPage()
-            pix = self.doc.render(i, pr.resolution() / 72)
-            img = QtGui.QImage(pix.samples, pix.width, pix.height, pix.stride, QtGui.QImage.Format_RGB888)
-            rect = painter.viewport()
-            sz = img.size().scaled(rect.size(), QtCore.Qt.KeepAspectRatio)
-            painter.setViewport(rect.x(), rect.y(), sz.width(), sz.height())
-            painter.setWindow(img.rect())
-            painter.drawImage(0, 0, img)
-            painter.setViewport(rect)
-            painter.setWindow(rect)
-        painter.end()
+        pages = chosen_pages(pr, self.doc.page_count, self.cv.current_page())
+        if not pages:
+            return W.QMessageBox.warning(self, 'Print', 'Choose a valid page range.')
+        if pr.outputFileName() and same_file(pr.outputFileName(), self.doc.path):
+            return W.QMessageBox.warning(self, 'Print', 'Print to a different file to keep the original intact.')
+        progress = W.QProgressDialog('Printing…', 'Cancel', 0, 0, self)
+        progress.setWindowModality(QtCore.Qt.WindowModal)
+        progress.setAutoReset(False)
+
+        def update(done, total):
+            progress.setMaximum(total)
+            progress.setValue(done)
+            return not progress.wasCanceled()
+
+        try:
+            ok = print_document(pr, self.doc, update, pages)
+            self.statusBar().showMessage('Print job sent' if ok else 'Print cancelled')
+        except ERRORS as exc:
+            W.QMessageBox.warning(self, 'Print failed', str(exc))
+        finally:
+            progress.close()
+            progress.deleteLater()
 
     # ---------- tools & the Properties toolbar ----------
     def set_tool(self, name, announce=True):
@@ -1191,7 +1243,14 @@ class Main(DocumentOps, W.QMainWindow):
         self.act_arch.setChecked(bool(d) and d.unit_style == "feet-inches")
         self.setWindowTitle(f"OpenRevu — {d.path}" if d and d.path else "OpenRevu")
 
+    def _filter_changed(self, text):
+        if text and self.mk_filter.hasFocus():
+            self._filter_timer.start()
+        else:
+            self.refresh_markups()
+
     def refresh_markups(self):
+        self._filter_timer.stop()
         self._rows = []
         t = self.mk_table
         t.setSortingEnabled(False)
@@ -1208,11 +1267,18 @@ class Main(DocumentOps, W.QMainWindow):
         t.setHorizontalHeaderLabels(headers)
         if d:
             q, st = self.mk_filter.text().lower(), self.mk_status.currentIndex()
+            totals, groups = {}, {}
             for m in markups:
+                r = m.measurement()
+                if r:
+                    kind, value, unit = r
+                    totals[kind, unit] = totals.get((kind, unit), 0) + value
+                    key = m.subject, kind, unit
+                    n, subtotal = groups.get(key, (0, 0))
+                    groups[key] = n + 1, subtotal + value
                 status = m.status
                 if st and STATUSES[st - 1] != status:
                     continue
-                r = m.measurement()
                 val = d.fmt(*r) if r else ""
                 cv = takeoff.values(m)
                 row = [str(m.page_no + 1), m.subject, m.kind, m.author, status, m.comment, val] \
@@ -1231,9 +1297,9 @@ class Main(DocumentOps, W.QMainWindow):
                         it.setData(QtCore.Qt.DisplayRole, int(txt))
                     t.setItem(i, c, it)
                 self._rows.append(m)
-            for k, ((subj, kind, unit), (n, tot)) in enumerate(sorted(d.takeoff_by_subject(markups).items())):
+            for k, ((subj, kind, unit), (n, tot)) in enumerate(sorted(groups.items())):
                 self.meas_table.insertRow(k)
-                for c, v in enumerate((subj, str(n), d.fmt(kind, tot, unit).split(" ")[0], {"area": f"{unit}²", "volume": f"{unit}³"}.get(kind, unit))):
+                for c, v in enumerate((subj, str(n), d.fmt(kind, tot, unit).split(" ")[0], takeoff.unit_text(kind, unit))):
                     self.meas_table.setItem(k, c, W.QTableWidgetItem(v))
         t.setSortingEnabled(True)
         if not getattr(self, "_mk_widths_set", False):
@@ -1242,7 +1308,7 @@ class Main(DocumentOps, W.QMainWindow):
             self._mk_widths_set = True
         self._rebuild_custom_fields()
         if d:
-            lines = [f"{k.title()}: {d.fmt(k, v, u)}" for (k, u), v in sorted(d.takeoff(markups).items())]
+            lines = [f"{k.title()}: {d.fmt(k, v, u)}" for (k, u), v in sorted(totals.items())]
             self.totals.setText("Totals — " + ("; ".join(lines) if lines else "no measurements yet"))
         else:
             self.totals.setText("")

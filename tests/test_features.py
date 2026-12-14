@@ -495,6 +495,19 @@ def test_compare(tmp_path):
     assert stats[0] == 0 and stats[1] > 0 and fitz.open(str(tmp_path / "diff.pdf")).page_count == 2
 
 
+def test_export_measurement_units(pdf, tmp_path):
+    import csv
+    d = Document(pdf)
+    d.add_rect_area(0, (10, 10, 110, 110))
+    d.add_rect_area(0, (120, 10, 220, 110), depth=2)
+    d.add_angle(0, (10, 10), (10, 100), (80, 100))
+    for export in (d.export_csv, d.export_summary_csv):
+        path = tmp_path / 'units.csv'
+        export(path)
+        with path.open(encoding='utf-8') as stream:
+            assert {row['unit'] for row in csv.DictReader(stream)} == {'ft²', 'ft³', '°'}
+
+
 def test_summary_csv(pdf, tmp_path):
     d = Document(pdf)
     d.add_count(0, (5, 5), group="Door"); d.add_count(0, (9, 9), group="Door")

@@ -1,7 +1,7 @@
 """Continuous-scroll PDF canvas with markup tools, selection, move and resize."""
 from __future__ import annotations
 
-from math import dist
+from math import dist, sqrt
 
 import pymupdf as fitz  # PyMuPDF
 from PyQt5 import QtCore, QtGui, QtWidgets as W
@@ -12,6 +12,12 @@ from .selection import SelectionOps
 from .scale_prompt import confirm_boundary
 
 GAP = 14
+# Backdrop/detail rendering and anchored wheel previews adapted from mdouglass95's OpenRevu fork.
+FULL_PAGE_PX = 8_000_000
+BACKDROP_PX = 2_000_000
+DETAIL_MARGIN = 0.25
+ZOOM_SETTLE_MS = 150
+ZOOM_MIN, ZOOM_MAX = 0.10 * 96 / 72, 8 * 96 / 72  # toolbar's 10–800% in pixels per point
 DRAG_TOOLS = {"Rectangle", "Ellipse", "Line", "Arrow", "Cloud", "Highlight", "Underline", "Strikeout",
               "Squiggly", "Calibrate", "Text", "Callout", "Redact", "RectArea", "EllipseArea", "Diameter",
               "Stamp", "Signature", "Viewport", "Snapshot", "Image", "Link", "CopyText"}
@@ -60,6 +66,7 @@ class Canvas(SelectionOps, W.QGraphicsView):
         self.tool_chest_item = None  # callable(pno, pt) when placing a tool chest item
         self._rects: list[QtCore.QRectF] = []
         self._pix: dict[int, W.QGraphicsPixmapItem] = {}
+        self._detail: dict[int, W.QGraphicsPixmapItem] = {}
         self._overlay: list = []
         self._hits: list = []
         self._hit_items: list = []
@@ -69,6 +76,11 @@ class Canvas(SelectionOps, W.QGraphicsView):
         self._mode = None   # move, resize, vertex, marquee, or pan
         self._last = None
         self._cur_page = 0
+        self._zooming = False  # scrollbar values are transient during preview and layout
+        self._wheel_zoom = None
+        self._settle_timer = QtCore.QTimer(self, singleShot=True, interval=ZOOM_SETTLE_MS)
+        self._settle_timer.timeout.connect(self._settle_wheel_zoom)
+        self.horizontalScrollBar().valueChanged.connect(self.render_visible)
         self.verticalScrollBar().valueChanged.connect(self._on_scroll)
         self.relayout()
         self.set_tool("Select")
@@ -84,9 +96,12 @@ class Canvas(SelectionOps, W.QGraphicsView):
 
     # ---------- layout & rendering ----------
     def relayout(self):
+        if self._wheel_zoom:
+            return self._settle_wheel_zoom()
         self._cue = None
         self.scene().clear()
         self._pix.clear()
+        self._detail.clear()
         self._overlay.clear()
         self._hit_items.clear()
         self._rects = []
@@ -96,6 +111,7 @@ class Canvas(SelectionOps, W.QGraphicsView):
             self._rects.append(QtCore.QRectF(0, y, w, h))
             y += h + GAP
             maxw = max(maxw, w)
+        self._cur_page = max(0, min(self._cur_page, len(self._rects) - 1))
         for i, r in enumerate(self._rects):
             r.moveLeft((maxw - r.width()) / 2)
             self.scene().addRect(r, QtGui.QPen(QtCore.Qt.NoPen), QtGui.QBrush(QtCore.Qt.white)).setZValue(0)
@@ -104,39 +120,69 @@ class Canvas(SelectionOps, W.QGraphicsView):
         self._draw_selection()
         self._draw_hits()
 
-    def _visible_pages(self, margin=1.0):
-        vr = self.mapToScene(self.viewport().rect()).boundingRect()
+    def _visible_pages(self, vr, margin=1.0):
         pad = vr.height() * margin
         top, bot = vr.top() - pad, vr.bottom() + pad
         return [i for i, r in enumerate(self._rects) if r.bottom() >= top and r.top() <= bot]
 
     def render_visible(self):
-        want = set(self._visible_pages())
-        for i in list(self._pix):
-            if i not in want:
-                self.scene().removeItem(self._pix.pop(i))
+        if self._zooming:
+            return
+        view = self.mapToScene(self.viewport().rect()).boundingRect()
+        want = set(self._visible_pages(view))
+        for i in self._pix.keys() - want:
+            self._drop_page(i)
+        dpr = max(1.0, self.devicePixelRatioF())
         for i in want:
-            if i not in self._pix and i < len(self._rects):
-                self._render_page(i)
+            page = self._rects[i]
+            pixels = page.width() * page.height() * dpr ** 2
+            large = pixels > FULL_PAGE_PX
+            if i not in self._pix:
+                scale = self.zoom * dpr
+                if large:
+                    scale *= sqrt(BACKDROP_PX / pixels)
+                self._pix[i] = self._add_pixmap(i, scale, 1)
+            if large:
+                self._render_detail(i, view, dpr)
 
-    def _render_page(self, i):
-        dpr = max(1.0, self.devicePixelRatioF())          # on a high-DPI screen render more pixels, so the page is sharp
-        pix = self.doc.render(i, self.zoom * dpr)
-        img = QtGui.QImage(pix.samples, pix.width, pix.height, pix.stride, QtGui.QImage.Format_RGB888)
+    def _render_detail(self, i, view, dpr):
+        page = self._rects[i]
+        seen = view.intersected(page)
+        old = self._detail.get(i)
+        if seen.isEmpty() or (old and old.sceneBoundingRect().contains(seen)):
+            return
+        dx, dy = view.width() * DETAIL_MARGIN, view.height() * DETAIL_MARGIN
+        area = view.adjusted(-dx, -dy, dx, dy).intersected(page)
+        clip = fitz.Rect(*self._to_pdf(i, area.topLeft()), *self._to_pdf(i, area.bottomRight()))
+        if old:
+            self.scene().removeItem(old)
+        self._detail[i] = self._add_pixmap(i, self.zoom * dpr, 2, clip)
+
+    def _add_pixmap(self, i, scale, layer, clip=None):
+        pix = self.doc.render(i, scale, clip)
+        img = QtGui.QImage(pix.samples_mv, pix.width, pix.height, pix.stride, QtGui.QImage.Format_RGB888)
         qpix = QtGui.QPixmap.fromImage(img.copy())
-        qpix.setDevicePixelRatio(dpr)                     # the logical size stays the same, so all coordinates are unchanged
+        ratio = scale / self.zoom
+        qpix.setDevicePixelRatio(ratio)
         item = self.scene().addPixmap(qpix)
-        item.setPos(self._rects[i].topLeft())
-        item.setZValue(1)
-        self._pix[i] = item
+        # MuPDF rounds the clip out to integer device pixels. Use its actual origin.
+        item.setPos(self._rects[i].topLeft() + QtCore.QPointF(pix.x, pix.y) / ratio)
+        item.setZValue(layer)
+        return item
+
+    def _drop_page(self, i):
+        for cache in (self._pix, self._detail):
+            if i in cache:
+                self.scene().removeItem(cache.pop(i))
 
     def invalidate(self, pages=None):
         """Re-render pages (all if None) after an edit."""
         self._snap_index = self._snap_page = None
         self._clear_cue()
+        if self._wheel_zoom:
+            return self._settle_wheel_zoom()
         for i in list(self._pix) if pages is None else pages:
-            if i in self._pix:
-                self.scene().removeItem(self._pix.pop(i))
+            self._drop_page(i)
         self.render_visible()
         self._draw_selection()
 
@@ -151,6 +197,8 @@ class Canvas(SelectionOps, W.QGraphicsView):
         self.relayout()
 
     def _on_scroll(self):
+        if self._zooming:
+            return
         self.render_visible()
         c = self.mapToScene(self.viewport().rect().center())
         for i, r in enumerate(self._rects):
@@ -165,6 +213,7 @@ class Canvas(SelectionOps, W.QGraphicsView):
         self.render_visible()
 
     def goto_page(self, i, y_offset=0.0):
+        self._settle_wheel_zoom()
         i = max(0, min(len(self._rects) - 1, i))
         self.verticalScrollBar().setValue(int(self._rects[i].top() - GAP + y_offset * self.zoom))
         self._cur_page = i
@@ -174,19 +223,47 @@ class Canvas(SelectionOps, W.QGraphicsView):
     def current_page(self) -> int:
         return self._cur_page
 
-    def set_zoom(self, z):
-        z = max(0.2, min(8.0, z))
-        keep = self._cur_page
-        self.zoom = z
-        self.relayout()
-        self.goto_page(keep)
-        self.zoom_changed.emit(z)
+    def set_zoom(self, z, anchor=None):
+        pos = self.viewport().rect().center() if anchor is None else anchor
+        self._zoom_to(z, pos, self._doc_point(pos))
+
+    def _doc_point(self, pos):
+        if not self._rects:
+            return None
+        sp = self.mapToScene(pos)
+        # In a side margin, still anchor to the page at this height.
+        i = min(range(len(self._rects)), key=lambda n: max(self._rects[n].top() - sp.y(),
+                                                          sp.y() - self._rects[n].bottom()))
+        return i, self._to_pdf(i, sp)
+
+    def _put_under(self, pos, keep):
+        if keep is None or keep[0] >= len(self._rects):
+            return
+        at = self.viewportTransform().map(self._to_scene(*keep))
+        for bar, delta in ((self.horizontalScrollBar(), at.x() - pos.x()),
+                           (self.verticalScrollBar(), at.y() - pos.y())):
+            bar.setValue(bar.value() + round(delta))
+
+    def _zoom_to(self, z, pos, keep):
+        self._settle_timer.stop()
+        self._wheel_zoom = None
+        self._zooming = True
+        try:
+            self.resetTransform()
+            self.zoom = max(ZOOM_MIN, min(ZOOM_MAX, z))
+            self.relayout()
+            self._put_under(pos, keep)
+        finally:
+            self._zooming = False
+        self._on_scroll()
+        self.zoom_changed.emit(self.zoom)
 
     def fit_page(self):
         if self.doc.page_count:
             pg = self.doc.doc[self._cur_page].rect
             vp = self.viewport()
-            self.set_zoom(min((vp.width() - 2 * GAP) / pg.width, (vp.height() - 2 * GAP) / pg.height))
+            z = min((vp.width() - 2 * GAP) / pg.width, (vp.height() - 2 * GAP) / pg.height)
+            self._zoom_to(z, QtCore.QPoint(vp.width() // 2, GAP), (self._cur_page, (pg.width / 2, 0)))
 
     def fit_width(self):
         if self.doc.page_count:
@@ -299,6 +376,7 @@ class Canvas(SelectionOps, W.QGraphicsView):
 
     # ---------- mouse ----------
     def mousePressEvent(self, ev):
+        self._settle_wheel_zoom()
         sp = self.mapToScene(ev.pos())
         if ev.button() == QtCore.Qt.MiddleButton:
             self._mode, self._last = "pan", ev.pos()
@@ -738,10 +816,27 @@ class Canvas(SelectionOps, W.QGraphicsView):
         self.context_requested.emit(hit, ev.globalPos(), pno, pt)
 
     def wheelEvent(self, ev):
-        if ev.modifiers() & QtCore.Qt.ControlModifier:
-            self.set_zoom(self.zoom * (1.15 if ev.angleDelta().y() > 0 else 1 / 1.15))
-        else:
-            super().wheelEvent(ev)
+        if not ev.modifiers() & QtCore.Qt.ControlModifier:
+            self._settle_wheel_zoom()
+            return super().wheelEvent(ev)
+        ev.accept()
+        delta = ev.angleDelta().y()
+        now = self._wheel_zoom[0] if self._wheel_zoom else self.zoom
+        z = max(ZOOM_MIN, min(ZOOM_MAX, now * (1.15 if delta > 0 else 1 / 1.15)))
+        if not delta or z == now:
+            return
+        # Reuse the original anchor to avoid accumulating scrollbar rounding errors.
+        pos = ev.pos()
+        keep = self._wheel_zoom[2] if self._wheel_zoom and pos == self._wheel_zoom[1] else self._doc_point(pos)
+        self._wheel_zoom = z, pos, keep
+        self._zooming = True
+        self.setTransform(QtGui.QTransform.fromScale(z / self.zoom, z / self.zoom))
+        self._put_under(pos, keep)
+        self._settle_timer.start()
+
+    def _settle_wheel_zoom(self):
+        if self._wheel_zoom:
+            self._zoom_to(*self._wheel_zoom)
 
     def keyPressEvent(self, ev):
         qt, key, mods = QtCore.Qt, ev.key(), ev.modifiers()

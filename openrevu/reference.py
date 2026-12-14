@@ -105,7 +105,9 @@ class Reference(W.QWidget):
             self.transfer(self.target, self.view)
 
     def transfer(self, src, dest):
-        if self.busy or not self.link.isChecked() or not src._rects or not dest._rects:
+        # Preview transforms and intermediate layout scrolls aren't PDF positions.
+        # zoom_changed triggers a single transfer once the anchor is restored.
+        if self.busy or src._zooming or dest._zooming or not self.link.isChecked() or not src._rects or not dest._rects:
             return
         self.busy = True
         try:

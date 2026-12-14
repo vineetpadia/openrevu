@@ -486,6 +486,7 @@ class DocumentOps:
     def show_summary(self):
         if not self._need_doc():
             return
+        from .takeoff_model import unit_text
         rows = sorted(self.doc.takeoff_by_subject().items())
         dlg = W.QDialog(self)
         dlg.setWindowTitle("Measurement summary")
@@ -494,7 +495,7 @@ class DocumentOps:
         t = W.QTableWidget(len(rows), 5)
         t.setHorizontalHeaderLabels(["Subject", "Measure", "Items", "Total", "Unit"])
         for i, ((s, k, u), (n, tot)) in enumerate(rows):
-            for c, v in enumerate((s, k, str(n), f"{tot:.3f}", u)):
+            for c, v in enumerate((s, k, str(n), f"{tot:.3f}", unit_text(k, u))):
                 t.setItem(i, c, W.QTableWidgetItem(v))
         lay.addWidget(t)
         b = W.QPushButton("Export CSV…")

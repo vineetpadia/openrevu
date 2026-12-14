@@ -9,6 +9,17 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 
 
+@pytest.fixture(scope='session', autouse=True)
+def qt_lifetime():
+    # QIcons and QPixmaps survive module boundaries. Never tear down and recreate
+    # QApplication underneath the icon cache or a pending deleteLater event.
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    yield app
+    from openrevu import icons
+    icons._cache.clear()
+
+
 @pytest.fixture(autouse=True)
 def no_unexpected_dialogs(monkeypatch):
     """A modal dialog would block a headless test forever. Make unexpected ones fail at once.

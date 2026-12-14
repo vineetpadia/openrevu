@@ -7,6 +7,7 @@ import shutil
 
 import pymupdf as fitz  # PyMuPDF
 
+from . import pdfmeasure
 from ._util import mutates
 
 
@@ -15,7 +16,12 @@ class PageOps:
     def _remap_scales(self, mapping: dict):
         """mapping: old page index -> new index (missing = page removed)."""
         self.page_scales = {mapping[k]: v for k, v in self.page_scales.items() if k in mapping}
+        self.viewports = [(mapping[p], r, sc) for p, r, sc in self.viewports if p in mapping]
         self._invalidate_pages()
+
+    def _transform_viewports(self, pno, matrix):
+        self._vp_state = None  # even a page with no details needs a new page-scale BBox
+        self.viewports = [(p, r * matrix if p == pno else r, sc) for p, r, sc in self.viewports]
 
     def _check(self, pnos):
         for p in pnos:
@@ -47,8 +53,10 @@ class PageOps:
             raise ValueError("rotation must be a multiple of 90")
         self._check(pnos)
         for p in pnos:
-            pg = self.doc[p]
+            pg = self._page(p)
+            old = pg.derotation_matrix
             pg.set_rotation((pg.rotation + degrees) % 360)
+            self._transform_viewports(p, old * pg.rotation_matrix)
 
     @mutates
     def move_page(self, src, dst):
@@ -75,29 +83,36 @@ class PageOps:
         if r.is_empty or r.width < 1 or r.height < 1:
             raise ValueError("crop rectangle outside page")
         cb = pg.cropbox
+        old = ~pdfmeasure.pdf_to_visual(pg)
         pg.set_cropbox(fitz.Rect(r.x0 + cb.x0, r.y0 + cb.y0, r.x1 + cb.x0, r.y1 + cb.y0))
+        self._transform_viewports(pno, old * pdfmeasure.pdf_to_visual(pg))
 
     @mutates
     def insert_pdf(self, path, at=None, pages=None, password=None):
-        src = self._open(path)
-        if src.needs_pass and not src.authenticate(password or ""):
-            raise PermissionError("source PDF is encrypted")
-        if pages is not None and any(not 0 <= q < len(src) for q in pages):
-            raise IndexError(f"the source PDF has {len(src)} pages; asked for {sorted(pages)}")
-        at = len(self.doc) if at is None else at
-        n, k = len(self.doc), (len(pages) if pages is not None else len(src))
-        kw = {"start_at": at}
+        from .core import Scale
         from .sheets import copy_records
-        if pages is not None:
-            for p in pages:
-                self.doc.insert_pdf(src, from_page=p, to_page=p, start_at=at)
-                copy_records(src, [p], self.doc, at)
-                at += 1
-        else:
-            self.doc.insert_pdf(src, **kw)
-            copy_records(src, range(len(src)), self.doc, kw["start_at"])
-        src.close()
-        self._remap_scales({i: i + (k if i >= kw["start_at"] else 0) for i in range(n)})
+        n = len(self.doc)
+        first = n if at is None else at
+        with self._open(path) as src:
+            if src.needs_pass and not src.authenticate(password or ""):
+                raise PermissionError("source PDF is encrypted")
+            selected = range(len(src)) if pages is None else list(pages)
+            if any(not 0 <= q < len(src) for q in selected):
+                raise IndexError(f"the source PDF has {len(src)} pages; asked for {sorted(selected)}")
+            k = len(selected)
+            default, scales, details, *_ = self._read_scales(src)
+            if pages is None:
+                self.doc.insert_pdf(src, start_at=first)
+            else:
+                for i, p in enumerate(selected, first):
+                    self.doc.insert_pdf(src, from_page=p, to_page=p, start_at=i)
+            copy_records(src, selected, self.doc, first)
+            pdfmeasure.copy_viewports(src, selected, self.doc, first)
+        self._remap_scales({i: i + (k if i >= first else 0) for i in range(n)})
+        for i, p in enumerate(selected, first):
+            if p in scales or (default != Scale() and default != self.default_scale):
+                self.page_scales[i] = scales.get(p, default)
+            self.viewports.extend((i, r, sc) for q, r, sc in details if q == p)
         return k
 
     @mutates
@@ -117,6 +132,7 @@ class PageOps:
         for p in pnos:
             out.insert_pdf(self.doc, from_page=p, to_page=p)
         copy_records(self.doc, pnos, out, 0)
+        pdfmeasure.copy_viewports(self.doc, pnos, out, 0)
         self._write_settings(out, list(pnos))      # scales, viewports, custom columns, and the unit style go with the pages
         out.save(out_path, garbage=3, deflate=True, **self._encryption_kwargs())   # a protected document stays protected
         return out_path
