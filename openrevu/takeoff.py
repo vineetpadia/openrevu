@@ -2,12 +2,14 @@
 from PyQt5 import QtCore, QtWidgets as W
 import pymupdf as fitz
 
-from .takeoff_model import (HEADERS, Assembly, add_legend, add_space, assemblies, export_csv,
+from .takeoff_model import (HEADERS, SUMMARY_HEADERS, Assembly, add_legend, add_space, assemblies,
+                            cost_summary, export_csv, export_xlsx,
                             is_space, render_legends, rows, set_assembly, set_formula, space_for,
                             spaces, unit_text, values)
 
 __all__ = ['open_workspace', 'refresh', 'render_legends', 'add_space', 'add_legend', 'spaces',
-           'space_for', 'is_space', 'values', 'set_formula', 'Assembly', 'set_assembly', 'export_csv']
+           'space_for', 'is_space', 'values', 'set_formula', 'Assembly', 'set_assembly', 'export_csv',
+           'export_xlsx', 'cost_summary']
 
 
 def open_workspace(window):
@@ -57,7 +59,7 @@ class Workspace(W.QDialog):
         super().__init__(window)
         self.main = window
         self.pending = self.canvas = self.document = self.watched = None
-        self.resize(820, 430)
+        self.resize(950, 490)
         layout = W.QVBoxLayout(self)
         self.tabs = W.QTabWidget()
         layout.addWidget(self.tabs)
@@ -72,16 +74,28 @@ class Workspace(W.QDialog):
         self.assembly.activated.connect(self._load_assembly)
         self.target = W.QComboBox()
         self.material, self.labor = _rate('Material'), _rate('Labor')
-        self._tab('Assemblies', 'Select a measured subject and enter costs per unit. Matching assemblies add together. '
-                  'A blank Assembly in the list means unpriced.', self.assembly, self.target,
-                  'Material', self.material, 'Labor', self.labor, _button('Save', self._assembly),
-                  _button('Remove', self._remove_assembly))
+        self.waste = W.QDoubleSpinBox(maximum=10000, decimals=2, suffix=' %')
+        self.waste.setToolTip('Extra material only. Enter 10 for 10% waste.')
+        self._tab('Assemblies', 'Name an assembly and set unit costs for the selected subject. '
+                  'Waste increases material only. Matching assemblies add together.', self.assembly, self.target,
+                  'Material', self.material, 'Waste', self.waste, 'Labor', self.labor,
+                  _button('Save', self._assembly), _button('Remove', self._remove_assembly))
+        self.tabs.setCurrentIndex(1)
         self.space = W.QLineEdit(placeholderText='Space name, e.g. Lobby')
         self.scope = W.QComboBox()
         self.scope.addItems(['Page only', 'Whole document'])
         self._tab('Spaces && legends', 'Drag a box on the drawing. The smallest space containing a measurement’s center wins. '
                   'Rename a space via Comment. Select a box to move or delete it.', self.space,
                   _button('Draw space', self._space), self.scope, _button('Draw legend', self._legend))
+        views = W.QHBoxLayout()
+        layout.addLayout(views)
+        self.view = W.QComboBox()
+        self.view.addItems(['Measurements', 'By space', 'By subject'])
+        self.view.currentIndexChanged.connect(self._show_rows)
+        views.addWidget(self.view)
+        self.status = W.QLabel()
+        views.addWidget(self.status, 1)
+        views.addWidget(_button('Refresh', lambda: refresh(window)))
         self.table = W.QTableWidget(editTriggers=W.QAbstractItemView.NoEditTriggers,
                                     selectionBehavior=W.QAbstractItemView.SelectRows, alternatingRowColors=True)
         self.table.verticalHeader().hide()
@@ -91,7 +105,7 @@ class Workspace(W.QDialog):
         layout.addLayout(bar)
         self.summary = W.QLabel()
         bar.addWidget(self.summary, 1)
-        bar.addWidget(_button('Refresh', lambda: refresh(window)))
+        bar.addWidget(_button('Excel…', self._excel))
         bar.addWidget(_button('Export CSV…', self._export))
         bar.addWidget(_button('Close', self.close))
         window.tabs.currentChanged.connect(self._tab_changed)
@@ -144,24 +158,13 @@ class Workspace(W.QDialog):
             self.space.clear()
             self.material.setValue(0)
             self.labor.setValue(0)
+            self.waste.setValue(0)
         self.setWindowTitle('Takeoff — ' + self.main._title())
         items = doc.markups()
         self._xrefs = [m.xref for m in items if m.measurement()]
-        data = list(rows(doc, items))
-        headers = HEADERS + [c['name'] for c in doc.columns]
-        self.table.setColumnCount(len(headers))
-        self.table.setHorizontalHeaderLabels(headers)
-        self.table.setRowCount(len(data))
-        for i, row in enumerate(data):
-            for j, value in enumerate(row):
-                text = f'{value:,.2f}' if 7 <= j <= 9 else str(value)
-                cell = W.QTableWidgetItem(text)
-                cell.setToolTip(text + '\nDouble-click to locate')
-                if isinstance(value, (float, int)):
-                    cell.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-                self.table.setItem(i, j, cell)
-        self.table.resizeColumnsToContents()
-        self.summary.setText(f'{len(data)} items  ·  Material ${sum(r[7] for r in data):,.2f}  ·  '
+        self.data = data = list(rows(doc, items))
+        self._show_rows()
+        self.summary.setText(f'Material ${sum(r[7] for r in data):,.2f}  ·  '
                              f'Labor ${sum(r[8] for r in data):,.2f}  ·  Total ${sum(r[9] for r in data):,.2f}')
         self.formulas = {c['name']: c.get('formula', '') for c in doc.columns if c['type'] == 'formula'}
         self.rates = {a.name: a for a in assemblies(doc)}
@@ -183,7 +186,34 @@ class Workspace(W.QDialog):
         if prior in targets:
             self.target.setCurrentIndex(self.targets.index(prior))
 
+    def _show_rows(self):
+        by = ('', 'Space', 'Subject')[self.view.currentIndex()]
+        data = cost_summary(self.data, by) if by else self.data
+        headers = [by] + SUMMARY_HEADERS if by else HEADERS + [c['name'] for c in self.document.columns]
+        costs = range(3, 6) if by else range(7, 10)
+        self.table.setColumnCount(len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.setRowCount(len(data))
+        for i, row in enumerate(data):
+            for j, value in enumerate(row):
+                text = f'{value:,.2f}' if j in costs else str(value)
+                if by and not j and not text:
+                    text = '(Unassigned)'
+                if not by and j == 6 and not text:
+                    text = 'Unpriced'
+                cell = W.QTableWidgetItem(text)
+                cell.setToolTip(text if by else text + '\nDouble-click to locate')
+                if isinstance(value, (float, int)):
+                    cell.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                self.table.setItem(i, j, cell)
+        self.table.resizeColumnsToContents()
+        unpriced = sum(not row[6] for row in self.data)
+        status = f'{len(self.data)} items  ·  {unpriced} unpriced'
+        self.status.setText(status if by or not data else status + '  ·  Double-click to locate')
+
     def _jump(self, index, column):
+        if self.view.currentIndex():
+            return
         m = next((m for m in self.document.markups() if m.xref == self._xrefs[index]), None)
         if m:
             self.main.cv.select(m)
@@ -213,6 +243,7 @@ class Workspace(W.QDialog):
         self.target.setCurrentIndex(self.targets.index(a.target))
         self.material.setValue(a.material)
         self.labor.setValue(a.labor)
+        self.waste.setValue(a.waste_pct)
 
     def _assembly(self):
         target = self.target.currentData()
@@ -221,7 +252,8 @@ class Workspace(W.QDialog):
         name = self.assembly.currentText().strip()
         if not name:
             return self.assembly.setFocus()
-        self._apply(set_assembly, self.document, Assembly(name, *target, self.material.value(), self.labor.value()))
+        self._apply(set_assembly, self.document, Assembly(name, *target, self.material.value(),
+                                                        self.labor.value(), self.waste.value()))
 
     def _remove_assembly(self):
         name = self.assembly.currentText()
@@ -283,10 +315,17 @@ class Workspace(W.QDialog):
                 return True
         return super().eventFilter(obj, event)
 
+    def _excel(self):
+        self._save_export('xlsx', 'Excel workbook', export_xlsx)
+
     def _export(self):
-        path, _ = W.QFileDialog.getSaveFileName(self, 'Export takeoff', 'takeoff.csv', 'CSV (*.csv)')
+        self._save_export('csv', 'CSV', export_csv)
+
+    def _save_export(self, suffix, label, writer):
+        path, _ = W.QFileDialog.getSaveFileName(self, 'Export takeoff', f'takeoff.{suffix}',
+                                                f'{label} (*.{suffix})')
         if path:
             try:
-                export_csv(self.document, path)
-            except OSError as e:
+                writer(self.document, path if path.lower().endswith('.' + suffix) else path + '.' + suffix)
+            except (OSError, ValueError) as e:
                 W.QMessageBox.warning(self, 'Export takeoff', str(e))

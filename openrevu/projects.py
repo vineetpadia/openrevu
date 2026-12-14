@@ -4,6 +4,8 @@ import sqlite3
 
 from PyQt5 import QtCore, QtWidgets as W
 
+from .project_archive import preflight_archive, preflight_restore
+from .project_batch import preflight_batch
 from .project_db import Project
 
 _ERRORS = (OSError, RuntimeError, ValueError, sqlite3.Error)
@@ -44,6 +46,15 @@ class ProjectDialog(W.QDialog):
         self.latest = W.QCheckBox('Latest only')
         top.addWidget(self.query)
         top.addWidget(self.latest)
+        tools = W.QPushButton('Project tools', autoDefault=False)
+        menu = W.QMenu(tools)
+        for action, label in [('archive', 'Archive all revisions…'), ('restore', 'Restore snapshot…'),
+                              ('slip', 'Batch slip sheets…'), ('links', 'Batch internal hyperlinks…')]:
+            if action == 'slip':
+                menu.addSeparator()
+            menu.addAction(label, lambda checked=False, key=action: self.run_tool(key))
+        tools.setMenu(menu)
+        top.addWidget(tools)
         layout.addLayout(top)
         self.table = t = W.QTableWidget(0, 7, editTriggers=W.QAbstractItemView.NoEditTriggers)
         t.setHorizontalHeaderLabels(['Set', 'Revision', 'Page', 'Sheet', 'Title', 'State', 'PDF'])
@@ -69,6 +80,78 @@ class ProjectDialog(W.QDialog):
         self.latest.toggled.connect(self.refresh)
         t.cellDoubleClicked.connect(self.open_hit)
         self.refresh()
+
+    def _with_progress(self, title, work):
+        dialog = W.QProgressDialog(title, 'Cancel', 0, 0, self)
+        dialog.setWindowTitle(title)
+        dialog.setWindowModality(QtCore.Qt.WindowModal)
+        dialog.setMinimumWidth(390)
+        dialog.findChild(W.QLabel).setTextFormat(QtCore.Qt.PlainText)
+        dialog.show()
+
+        def update(message):
+            dialog.setLabelText(message)
+            W.QApplication.processEvents()
+            if dialog.wasCanceled():
+                raise InterruptedError('Cancelled')
+
+        try:
+            update(title)
+            return work(update)
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
+    def _confirm(self, plan):
+        dialog = W.QDialog(self, windowTitle='Project preflight · dry run')
+        layout = W.QVBoxLayout(dialog)
+        layout.addWidget(W.QLabel('Project-wide, regardless of search or selection. No files written yet.'))
+        details = W.QPlainTextEdit(readOnly=True)
+        details.setPlainText(plan.preview)
+        layout.addWidget(details)
+        layout.addWidget(W.QLabel('Continue to write into a new folder only. The current project is not updated.'))
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.Cancel)
+        buttons.addButton('Continue…', W.QDialogButtonBox.AcceptRole)
+        buttons.button(W.QDialogButtonBox.Cancel).setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(640, 380)
+        return dialog.exec_() == W.QDialog.Accepted
+
+    def run_tool(self, action):
+        if action == 'restore':
+            path, _ = W.QFileDialog.getOpenFileName(self, 'Restore trusted snapshot', '', 'Project snapshot (*.zip)')
+            if not path:
+                return
+
+        def prepare(progress):
+            if action == 'restore':
+                return preflight_restore(path, progress)
+            if action == 'archive':
+                return preflight_archive(self.project, progress)
+            return preflight_batch(self.project, action, progress)
+
+        try:
+            plan = self._with_progress('Project preflight', prepare)
+            if not self._confirm(plan):
+                return
+            folder, _ = W.QFileDialog.getSaveFileName(
+                self, 'Name a NEW output folder', f'Project-{action}',
+                options=W.QFileDialog.DontConfirmOverwrite)
+            if not folder:
+                return
+            result = self._with_progress('Writing project output', lambda cb: plan.run(folder, cb))
+        except InterruptedError:
+            return
+        except FileExistsError:
+            return W.QMessageBox.warning(self, 'Project', 'Choose a new folder name that does not already exist.')
+        except Exception as exc:  # PDF and ZIP readers can raise format-specific errors
+            return W.QMessageBox.warning(self, 'Project', str(exc))
+        message = f'Created: {result}'
+        if action == 'restore':
+            message += '\nUse Open or create project to open the restored catalog.'
+        W.QMessageBox.information(self, 'Project', message)
 
     def refresh(self):
         self.timer.stop()

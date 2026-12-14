@@ -89,7 +89,6 @@ class PageOps:
 
     @mutates
     def insert_pdf(self, path, at=None, pages=None, password=None):
-        from .core import Scale
         from .sheets import copy_records
         n = len(self.doc)
         first = n if at is None else at
@@ -100,7 +99,7 @@ class PageOps:
             if any(not 0 <= q < len(src) for q in selected):
                 raise IndexError(f"the source PDF has {len(src)} pages; asked for {sorted(selected)}")
             k = len(selected)
-            default, scales, details, *_ = self._read_scales(src)
+            default, scales, details, *_, explicit = self._read_scales(src)
             if pages is None:
                 self.doc.insert_pdf(src, start_at=first)
             else:
@@ -110,7 +109,7 @@ class PageOps:
             pdfmeasure.copy_viewports(src, selected, self.doc, first)
         self._remap_scales({i: i + (k if i >= first else 0) for i in range(n)})
         for i, p in enumerate(selected, first):
-            if p in scales or (default != Scale() and default != self.default_scale):
+            if p in scales or (explicit and (default != self.default_scale or not self.default_scale_explicit)):
                 self.page_scales[i] = scales.get(p, default)
             self.viewports.extend((i, r, sc) for q, r, sc in details if q == p)
         return k

@@ -444,20 +444,28 @@ class DocumentOps:
         v = self._form_dialog("Scale ratio (paper : real)", [("Paper inches", "0.25"), ("Real length", "1"), ("Unit", "ft")])
         if not v:
             return
-        scope, ok = W.QInputDialog.getItem(self, "Scale", "Apply to:", ["This page", "All pages"], 0, False)
-        if not ok:
-            return
         try:
-            sc = Scale.from_ratio(float(v["Paper inches"]), float(v["Real length"]), v["Unit"])
+            sc = Scale.from_ratio(float(v["Paper inches"]), float(v["Real length"]), v["Unit"].strip())
         except ValueError as e:
             return W.QMessageBox.warning(self, "OpenRevu", str(e) or "Invalid numbers")
-        from .scale_prompt import scale_choice
-        all_pages = scope == 'All pages'
-        page = self.cv.current_page()
-        choice = scale_choice(self, self.doc, None if all_pages else [page])
+        self._apply_scale(sc)
+
+    def scale_preset(self):
+        from .scale_prompt import choose_preset
+        if self._need_doc():
+            sc = choose_preset(self)
+            if sc is not None:
+                self._apply_scale(sc)
+
+    def _apply_scale(self, sc):
+        from .scale_prompt import scale_choice, scale_targets
+        target = scale_targets(self, self.doc, self.cv.current_page())
+        if target is None:
+            return
+        pages, kwargs, description = target
+        choice = scale_choice(self, self.doc, pages)
         if choice is not None:
-            self._run(self.doc.set_scale, sc, reset_pages=all_pages, page=None if all_pages else page,
-                      recalculate=choice, msg='Scale set')
+            self._run(self.doc.set_scale, sc, **kwargs, recalculate=choice, msg=f'Scale set: {description}')
 
     def remove_viewport(self):
         if not self._need_doc():
@@ -475,13 +483,33 @@ class DocumentOps:
                 self._run(self.doc.remove_viewport, options[name], recalculate=choice, msg='Viewport removed')
 
     def show_scales(self):
-        if self._need_doc():
-            d = self.doc
-            lines = [f"Default: 1 pt = {d.default_scale.unit_per_pt:.6g} {d.default_scale.unit}"]
-            lines += [f"Page {p + 1}: 1 pt = {s.unit_per_pt:.6g} {s.unit}" for p, s in sorted(d.page_scales.items())]
-            lines += [f'Page {p + 1} viewport ({r.x0:.0f}, {r.y0:.0f})–({r.x1:.0f}, {r.y1:.0f}): '
-                      f'1 pt = {s.unit_per_pt:.6g} {s.unit}' for p, r, s in d.viewports]
-            W.QMessageBox.information(self, "Scales", "\n".join(lines))
+        from .scale_prompt import choose_preset, scale_choice, scale_manager, viewport_scale
+        from .scale_setup import set_viewport_scale
+        if not self._need_doc():
+            return
+        d = self.doc
+        action, index = scale_manager(self, d, self.cv.current_page())
+        if action == 'page':
+            return self.scale_preset()
+        if not action or index is None:
+            return
+        page, _, old = d.viewports[index]
+        if action in ('preset', 'ratio'):
+            try:
+                sc = choose_preset(self, old) if action == 'preset' else viewport_scale(self, old)
+            except ValueError as e:
+                return W.QMessageBox.warning(self, 'Invalid viewport scale', str(e))
+            if sc is None or sc == old:
+                return
+            choice = scale_choice(self, d, [page])
+            if choice is not None:
+                self._run(set_viewport_scale, d, index, sc, recalculate=choice, msg='Viewport scale updated')
+        elif action == 'remove' and W.QMessageBox.question(self, 'Remove viewport',
+                f'Remove viewport {index + 1} on page {page + 1}?', W.QMessageBox.Yes | W.QMessageBox.Cancel,
+                W.QMessageBox.Cancel) == W.QMessageBox.Yes:
+            choice = scale_choice(self, d, [page])
+            if choice is not None:
+                self._run(d.remove_viewport, index, recalculate=choice, msg='Viewport removed')
 
     def show_summary(self):
         if not self._need_doc():

@@ -270,7 +270,7 @@ def test_context_menu_actions(win, monkeypatch):
     m = w.doc.markups()[0]; w.cv.select(m)
     menu = w.build_context_menu(m)
     labels = [a.text() for a in menu.actions() if not a.isSeparator()]
-    assert labels == ["Properties", "Copy", "Duplicate", "Delete", "Set status", "Reply…", "Add to Tool Chest…"]
+    assert labels == ["Line style…", "Properties", "Copy", "Duplicate", "Delete", "Set status", "Reply…", "Add to Tool Chest…"]
     status_menu = [a for a in menu.actions() if a.text() == "Set status"][0].menu()
     [a for a in status_menu.actions() if a.text() == "Rejected"][0].trigger()
     assert w.doc.markups()[0].status == "Rejected"
@@ -282,6 +282,7 @@ def test_context_menu_actions(win, monkeypatch):
     [a for a in menu.actions() if a.text() == "Delete"][0].trigger()
     assert len(w.doc.markups()) == 1
     empty = w.build_context_menu(None, 0, (50.0, 60.0))
+    assert empty.actions()[1].text() == 'Dynamic stamp here…'
     paste = empty.actions()[0]
     assert paste.text() == "Paste here" and paste.isEnabled()      # clipboard was filled by Duplicate
     paste.trigger()

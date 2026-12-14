@@ -724,14 +724,15 @@ class Document(SheetOps, PageOps):
     # --- scales (default + per page), persisted in PDF keywords ---
     def _load_scales(self):
         self._vp_state = None
-        default, pages, self.viewports, self.unit_style, self.fraction, self.columns = self._read_scales(self.doc)
+        (default, pages, self.viewports, self.unit_style, self.fraction, self.columns,
+         self.default_scale_explicit) = self._read_scales(self.doc)
         return default, pages
 
     @staticmethod
     def _read_scales(doc):
         default, pages, details = Scale(), {}, []
         style, fraction, columns = 'decimal', 16, []
-        legacy_default = False
+        legacy_default = explicit = False
         kw = (doc.metadata or {}).get("keywords") or ""
         for part in kw.split(";"):
             if part.startswith(TAG + "-scales="):
@@ -745,9 +746,10 @@ class Document(SheetOps, PageOps):
                     pages = {int(k): Scale.from_dict(v) for k, v in d.get('pages', {}).items()}
                     # Legacy OpenRevu kept page overrides here. The fork instead
                     # stores them only in /VP, even when the default is calibrated.
-                    legacy_default = 'pages' in d and default != Scale()
+                    explicit = d.get('defaultCalibrated', default != Scale()) is True
+                    legacy_default = 'pages' in d and explicit
                     if d.get('vpImported'):  # do not resurrect a removed viewport on undo or reopen
-                        return default, pages, details, style, fraction, columns
+                        return default, pages, details, style, fraction, columns, explicit
                     break
                 except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
                     continue
@@ -768,7 +770,7 @@ class Document(SheetOps, PageOps):
                         pages.setdefault(p, sc)
                 elif p not in native:
                     details.append((p, r, sc))
-        return default, pages, details, style, fraction, columns
+        return default, pages, details, style, fraction, columns, explicit
 
     def _settings_blob(self, pages=None) -> dict:
         """The document settings that are stored in the PDF. With `pages` (a list of page indexes), only those pages
@@ -776,6 +778,7 @@ class Document(SheetOps, PageOps):
         keep = {p: i for i, p in enumerate(pages)} if pages is not None else None
         remap = (lambda p: p) if keep is None else (lambda p: keep[p])
         return {"default": self.default_scale.to_dict(), "vpImported": True,
+                "defaultCalibrated": self.default_scale_explicit,
                 "pages": {str(remap(k)): v.to_dict() for k, v in self.page_scales.items() if keep is None or k in keep},
                 "viewports": [{"page": remap(p), "rect": list(r), "scale": sc.to_dict()} for p, r, sc in self.viewports
                               if keep is None or p in keep],
@@ -789,7 +792,7 @@ class Document(SheetOps, PageOps):
         md["keywords"] = ";".join(kw)
         target.set_metadata(md)
         # Undo checkpoints also write settings. Don't reload every page on each pen stroke.
-        state = repr((len(target), self.default_scale, self.page_scales, self.viewports))
+        state = repr((len(target), self.default_scale, self.default_scale_explicit, self.page_scales, self.viewports))
         if target is self.doc and self._vp_state == state:
             return
         by_page = {}
@@ -799,7 +802,7 @@ class Document(SheetOps, PageOps):
             default = p not in self.page_scales
             sc = self.scale_for(p)
             page = None
-            if not default or sc != Scale():
+            if not default or self.default_scale_explicit:
                 page = (target[i].rect, (sc.unit, sc.unit_per_pt), default, False)
             details = []
             if p in by_page:
@@ -974,6 +977,7 @@ class Document(SheetOps, PageOps):
                 self.page_scales[p] = scale
         else:
             self.default_scale = scale
+            self.default_scale_explicit = True
         if recalculate:
             self.recalculate_measurements(None if reset_pages else selected)
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import time
 import uuid
 
@@ -23,7 +24,7 @@ def recovery_dir() -> str:
             d = os.path.expanduser("~/Library/Application Support/OpenRevu/recovery")
         else:
             d = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "openrevu", "recovery")
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d, mode=0o700, exist_ok=True)
     return d
 
 
@@ -62,10 +63,22 @@ def write(doc_id: str, data: bytes, original_path: str | None, title: str, encry
     for path, payload, mode in ((pdf, data, "wb"), (meta, json.dumps({
             "id": doc_id, "pid": os.getpid(), "path": original_path, "title": title,
             "time": time.time(), "encrypted": encrypted}), "w")):
-        tmp = path + ".tmp"
-        with open(tmp, mode, **({"encoding": "utf-8"} if mode == "w" else {})) as f:
-            f.write(payload)
-        os.replace(tmp, path)
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), suffix='.tmp', delete=False,
+                                         mode=mode, encoding='utf-8' if mode == 'w' else None) as f:
+            tmp = f.name
+            try:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+                f.close()
+                os.replace(tmp, path)
+            finally:
+                if not f.closed:
+                    f.close()
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
 
 
 def remove(doc_id: str) -> None:
@@ -79,7 +92,9 @@ def remove(doc_id: str) -> None:
 def _valid(m) -> bool:
     return (isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].isalnum()
             and isinstance(m.get("pid"), int) and not isinstance(m["pid"], bool)
-            and isinstance(m.get("time"), (int, float)) and isinstance(m.get("title", ""), str))
+            and 0 < m['pid'] <= 2147483647
+            and isinstance(m.get('time'), (int, float)) and 0 <= m['time'] <= 32503680000
+            and isinstance(m.get('title'), str) and isinstance(m.get('path'), (str, type(None))))
 
 
 def entries(own_ids=()) -> list[dict]:
@@ -96,12 +111,14 @@ def entries(own_ids=()) -> list[dict]:
         try:
             with open(meta_path, encoding="utf-8") as f:
                 m = json.load(f)
-            if not _valid(m):
+            if not _valid(m) or m['id'] != name[:-5]:
                 raise ValueError("not a snapshot description")
             pdf = os.path.join(d, m["id"] + ".pdf")
             if not os.path.exists(pdf):
                 raise ValueError("missing snapshot")
-        except (OSError, ValueError):        # includes a JSON file that holds a list, null, or other types
+        except OSError:
+            continue  # A transient read error is not evidence the snapshot is corrupt.
+        except (ValueError, RecursionError):
             for p in (meta_path, os.path.join(d, name[:-5] + ".pdf")):
                 try:
                     os.remove(p)

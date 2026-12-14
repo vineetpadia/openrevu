@@ -67,13 +67,18 @@ class Project:
 
     def add(self, path, revision='Original', previous=None, progress=None):
         """Append a revision to previous's history, or create a new file history."""
+        name = self._file(previous)[0] if previous is not None else None
+        return self._add(path, revision, name, progress)
+
+    def _add(self, path, revision, name, progress):
+        """An explicit set name preserves history even when restored PDFs are renamed."""
         path = Path(path).resolve(strict=True)
         revision = revision.strip()
         if not revision:
             raise ValueError('Supply a revision label')
-        name = self._file(previous)[0] if previous is not None else path.name
         with self.db:
-            if previous is None:
+            if name is None:
+                name = path.name
                 # Different folders can contain different sets with the same file name.
                 n = 1
                 while self.db.execute('SELECT 1 FROM files WHERE name=?', (name,)).fetchone():

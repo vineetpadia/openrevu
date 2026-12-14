@@ -6,7 +6,7 @@
 
 ## Status
 
-OpenRevu is a beta. It is not a full replacement for Bluebeam Revu.
+OpenRevu 1.0 focuses on local 2D drawings, review and estimating. It is not a full replacement for Bluebeam Revu. Group review is still beta.
 Read the section "Known limits" before you use it for important work.
 
 - The automatic tests pass on Linux, macOS, and Windows.
@@ -123,13 +123,20 @@ The main toolbar stays focused on drawing. These tools appear in menus or when y
 ### Takeoff & estimates
 
 - **Formula columns**: Add a numeric column such as `Unit price` from the Markups List header. Use `Value * [Unit price] * 1.1` for price with 10% waste. Missing inputs show `#ERR`. Formulas are read-only in Properties and included in exports.
-- **Assemblies**: Give a measured subject material and labor rates per unit. Matching rates stack when subject, measurement kind and unit all match. These are simple cost assemblies, not bills of materials. Formula columns do not change assembly rates.
+- **Assemblies**: Give a measured subject material and labor rates per unit. Matching rates stack when subject, measurement kind and unit all match. These are simple cost assemblies, not bills of materials. Formula columns do not change assembly rates. Waste increases material only: 100 ft² at $2 material, 10% waste and $1 labor costs $320.
+- **Cost review**: Switch from Measurements to By space or By subject. Check unpriced items before relying on the total. **Excel** creates an independent `.xlsx` with Summary, Takeoff and Rates sheets. Blue inputs include quantities and rates; formula totals update in the workbook. Assignments are fixed: do not reorder the rates. Changes do not flow back to the PDF. Re-export after editing drawings.
 - **Spaces & legends**: Draw a named rectangular space. The smallest space containing the center of a markup wins. Draw a page or document legend to show quantities and costs. Legends refresh on edits and save. Use **Export CSV** for itemized estimates.
 - **Calibration**: When changing a scale with existing measurements, choose Recalculate, Keep values or Cancel. Recalculation updates affected quantities and labels in one undo step. Keeping values can mix calibrations. A measurement uses one scale at the mean of its vertices, not multiple partial scales. The most recently added matching viewport wins. Check boundaries and totals, especially after moving a markup or replacing a sheet.
 
 ### Local projects
 
 Add saved PDFs, link a new revision as a separate file, search by sheet or text, and compare a revision with its predecessor. The SQLite catalog contains local paths and extracted text, **not PDF backups**. Protect the catalog like the drawings. Reindex changed files. Password-protected PDFs are not indexed.
+
+Under **Project tools**, preview saved inputs before confirming. Choose a **new** destination folder. Save pending edits first.
+
+- **Archive** includes complete PDFs for all revisions, not just visible content. Share `project.zip` privately. **Restore** validates SHA-256 checksums and builds a new `project.orproj` with numbered PDF filenames. Keep these files together. Checksums do not establish trust. Limits: 10,000 PDFs, 1 GiB each and 16 GiB total.
+- **Slip-sheet** matches sheet numbers between the last two revisions of each eligible set, transferring older markups. Verify positions and scales, especially after rotation or size changes.
+- **Links** adds internal links for matching sheet numbers in selectable text within each latest PDF, not between PDFs. Batch tools reject ambiguous numbers and signed or encrypted inputs.
 
 ## Basic use
 
@@ -140,6 +147,10 @@ Add saved PDFs, link a new revision as a separate file, search by sheet or text,
 5. To change a markup, click it. Drag it to move it. Drag the square handle to resize it.
 6. Right-click a markup to copy it, delete it, set its status, or reply to it.
 7. Press **Ctrl+S** to save.
+
+Use **View → Workspace** to switch between Reading, Review and Estimating or save a named arrangement of panels and toolbars. It does not change the drawing.
+
+Right-click a shape for **Line style** (patterns and, on lines, endpoints), or plain FreeText for **Text size**. Right-click an empty area for **Dynamic stamp here**, or choose **Sign → Dynamic stamp**. Author, date and physical page number are fixed at placement. This is not a digital signature.
 
 Press **Ctrl+Z** to undo and **Ctrl+Y** to redo. OpenRevu keeps the last 30 steps.
 
@@ -167,6 +178,8 @@ Links to files and programs are never opened.
 3. Pick **Length**, **Area**, or another measure tool.
 4. For a polyline or a polygon, click each point. Double-click to finish.
 5. Open **Measurement summary** to see the totals.
+
+**Measure → Scale presets** offers architectural, engineering and metric scales for selected pages or a default. **Manage scales** lists page scales and lets you edit detail viewports. The uncalibrated indicator refers to the page outside detail viewports. Always check a known dimension before pricing work.
 
 You can also set the scale as a ratio. Use the menu **Measure > Set scale by ratio**, or the **Measurements** panel.
 The status bar always shows the scale of the current page.
@@ -217,11 +230,11 @@ Other viewers may ignore these keys. OpenRevu also reads supported rectilinear P
 
 ### Peer review (beta)
 
-1. Open identical, saved copies of a PDF on two computers. Use a trusted LAN or VPN; no relay or account is required.
-2. Choose **File → Peer review**. The host picks their reachable IPv4 address, starts hosting, then copies the invitation. Share it privately. The temporary TCP port must be reachable from the other device.
-3. On the second computer choose **Join**, paste the invitation, and click Join. Wait for **Review live**. Hide the dialog to draw; the status bar button reopens it.
+1. Everyone opens a byte-identical, saved PDF in OpenRevu 1.0. The host can invite seven guests on a trusted LAN or VPN. The host relays edits; no external service or account is required. Older review clients cannot join.
+2. Choose **File → Peer review**. The host picks their reachable IPv4 address, starts hosting, then copies the invitation. Share it privately. The temporary TCP port must be reachable from each guest.
+3. On each guest computer choose **Join**, paste the invitation, and click Join. Check the member count. Hide the dialog to draw; the status bar button reopens it.
 4. New shapes, clouds, ink, notes and text boxes sync, including edits, deletion, comments, author, replies and statuses. Existing annotations, measurements, groups, custom fields, stamps, spaces, highlights and document changes are not shared. Keep the review tab active and avoid changing the underlying pages. Save each copy separately.
-5. During network loss keep both sessions open. The guest can **Reconnect** to merge offline changes. Concurrent edits to the same markup resolve as a whole by version counter, then host on ties; use Undo promptly to restore a replaced version. A full session (2,000 records including deletions, or about 800 KB) requires starting over with one agreed saved copy. Disconnect before closing to invalidate the invitation.
+5. During network loss keep the applications and review sessions open. A guest can **Reconnect** to merge offline changes. Concurrent edits to the same markup resolve as a whole by version counter, then writer ID (host wins ties); use Undo promptly to restore a replaced version. A full session (2,000 records including replies and deletions, or about 800 KB) requires starting over with one agreed saved copy. Disconnect before closing to invalidate the invitation.
 
 Transport uses ephemeral X25519, pairing-code authentication and ChaCha20-Poly1305. Anyone with the invitation can act as a peer until hosting stops. This protocol has not had an independent security audit. The PDF itself is not transmitted. Protect the invitation and your local copies.
 
@@ -385,7 +398,7 @@ This is also true for rotated and cropped pages.
 
 OpenRevu does not have these functions:
 
-- **Multi-user hosted sessions.** Direct peer review supports two computers, not Studio Sessions or shared cloud storage.
+- **Hosted sessions.** Direct review supports eight participants, not persistent Studio Sessions or shared cloud storage. Advanced line and font styling is not synchronized.
 - **A full Bluebeam tool-set import.** Only the `.btx` tool sets are read (see above), not `.bpx` or `.bax` files.
 - **Shared project hosting.** Project catalogs are local, not synchronized between users.
 

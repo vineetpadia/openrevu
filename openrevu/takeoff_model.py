@@ -5,6 +5,7 @@ import ast
 import base64
 import csv
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 import json
 import math
@@ -179,6 +180,7 @@ class Assembly:
     unit: str
     material: float
     labor: float
+    waste_pct: float = 0
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name.strip():
@@ -188,6 +190,13 @@ class Assembly:
         for rate in (self.material, self.labor):
             if type(rate) not in (int, float) or _number(rate) < 0:
                 raise ValueError('Use nonnegative rates')
+        if type(self.waste_pct) not in (float, int) or _number(self.waste_pct) < 0:
+            raise ValueError('Use a nonnegative waste percentage')
+
+    @property
+    def adjusted_material(self):
+        """Material rate including waste. Labor always uses measured quantity."""
+        return Decimal(str(self.material)) * (1 + Decimal(str(self.waste_pct)) / 100)
 
     @property
     def target(self):
@@ -222,24 +231,59 @@ def unit_text(kind, unit):
     return {'angle': '°', 'area': unit + '²', 'volume': unit + '³'}.get(kind, unit)
 
 
-def rows(doc, markups=None):
-    items = doc.markups() if markups is None else markups
+def _priced_rows(doc, markups=None):
+    """Keep the raw matching key alongside each CSV-compatible detail row."""
+    items = doc.markups() if markups is None else list(markups)
     index = spaces(doc, items)
     rates = {}
     for a in assemblies(doc):
         rates.setdefault(a.target, []).append(a)
+    prices = {key: (' + '.join(a.name for a in group),
+                    sum(a.adjusted_material for a in group),
+                    sum(Decimal(str(a.labor)) for a in group))
+              for key, group in rates.items()}
     for m in items:
         measurement = m.measurement()
         if not measurement:
             continue
         kind, qty, unit = measurement
-        matches = rates.get((m.subject, kind, unit), [])
-        material = round(qty * sum(a.material for a in matches), 2)
-        labor = round(qty * sum(a.labor for a in matches), 2)
+        target = m.subject, kind, unit
+        names, mat_rate, labor_rate = prices.get(target, ('', 0, 0))
+        # Match Excel ROUND: round each extended component once, after stacking.
+        quantity = Decimal(str(qty))
+        material, labor = (int((quantity * rate * 100).to_integral_value(rounding=ROUND_HALF_UP))
+                           for rate in (mat_rate, labor_rate))
         data = values(m)
-        yield [m.page_no + 1, space_for(m, index), m.subject, kind, unit_text(kind, unit), qty,
-               ' + '.join(a.name for a in matches), material, labor, round(material + labor, 2),
-               *(data.get(c['name'], '') for c in doc.columns)]
+        yield target, [m.page_no + 1, space_for(m, index), m.subject, kind, unit_text(kind, unit), qty,
+                       names, material / 100, labor / 100, (material + labor) / 100,
+                       *(data.get(c['name'], '') for c in doc.columns)]
+
+
+def rows(doc, markups=None):
+    for _, row in _priced_rows(doc, markups):
+        yield row
+
+
+SUMMARY_HEADERS = ['Items', 'Unpriced', 'Material', 'Labor', 'Total']
+
+
+def cost_summary(data, by):
+    """Roll up costs, not quantities: a space or subject can contain mixed units."""
+    column = {'Space': 1, 'Subject': 2}[by]
+    groups = {}
+    for row in data:
+        totals = groups.setdefault(row[column], [0, 0, 0, 0])
+        totals[0] += 1
+        totals[1] += not row[6]
+        totals[2] += round(row[7] * 100)
+        totals[3] += round(row[8] * 100)
+    return [[key, n, unpriced, mat / 100, labor / 100, (mat + labor) / 100]
+            for key, (n, unpriced, mat, labor) in sorted(groups.items())]
+
+
+def export_xlsx(doc, path):
+    from .estimate_xlsx import write_estimate
+    write_estimate(path, assemblies(doc), doc.columns, list(_priced_rows(doc)))
 
 
 def export_csv(doc, path):

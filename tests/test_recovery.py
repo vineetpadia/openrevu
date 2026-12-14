@@ -148,7 +148,7 @@ def test_wrong_password_skips_that_document_only(app, pdf, tmp_path, isolated_re
     assert w2.offer_recovery() == 1 and w2.tabs.count() == 1
 
 
-def test_damaged_snapshots_are_cleaned_up_not_offered(app, isolated_recovery_dir, monkeypatch):
+def test_invalid_metadata_cleaned_but_unreadable_pdf_retained(app, isolated_recovery_dir, monkeypatch):
     d = recovery.recovery_dir()
     open(os.path.join(d, "a.json"), "w").write("{not json")
     json.dump({"id": "b", "pid": 999999991, "title": "x", "time": 1}, open(os.path.join(d, "b.json"), "w"))     # no pdf
@@ -162,7 +162,22 @@ def test_damaged_snapshots_are_cleaned_up_not_offered(app, isolated_recovery_dir
     w = Main(); choose(monkeypatch, "Recover")
     warned = []
     monkeypatch.setattr(QtWidgets.QMessageBox, "warning", staticmethod(lambda *a, **k: warned.append(a[2])))
-    assert w.offer_recovery() == 0 and warned and "could not be recovered" in warned[0] and files(d) == []
+    assert w.offer_recovery() == 0 and warned and 'could not be recovered' in warned[0]
+    assert sorted(files(d)) == ['c.json', 'c.pdf']
+    choose(monkeypatch, 'Discard')
+    assert w.offer_recovery() == 0 and files(d) == []
+
+
+def test_recovery_unavailable_does_not_block_save(app, pdf, monkeypatch):
+    w = Main(pdf)
+    w.doc.add_rect(0, fitz.Rect(10, 10, 60, 60))
+    def fail():
+        raise PermissionError('Denied')
+    monkeypatch.setattr(recovery, 'recovery_dir', fail)
+    assert w.offer_recovery() == 0
+    assert w._save(w.doc) and not w.doc.modified
+    assert len(Document(pdf).markups()) == 1
+    w.close()
 
 
 def test_a_full_disk_does_not_interrupt_work(app, pdf, isolated_recovery_dir, monkeypatch):

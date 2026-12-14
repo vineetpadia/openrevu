@@ -15,7 +15,7 @@ from .core import STATUSES, Document
 from .gui_ops import ERRORS, DocumentOps, parse_pages  # noqa: F401  (parse_pages re-exported)
 from .printing import chosen_pages, print_document
 from .filesafety import same_file
-from . import recovery, takeoff
+from . import recovery, takeoff, scale_setup, markup_style, workspaces
 from .reference import toggle_reference
 from .projects import open_project
 from .peer_ui import open_review
@@ -239,7 +239,7 @@ class Main(DocumentOps, W.QMainWindow):
                 recovery.write(d.recovery_id, d._snapshot(), d.path, self.tabs.tabText(i).lstrip("*"), bool(d._password))
                 self._autosave_rev[d.recovery_id] = d.revision
                 n += 1
-            except OSError as e:     # a full disk must not interrupt the user's work
+            except (OSError, ValueError, RuntimeError) as e:     # snapshot failures must not interrupt editing
                 self.statusBar().showMessage(f"Autosave failed: {e}")
         return n
 
@@ -247,12 +247,17 @@ class Main(DocumentOps, W.QMainWindow):
         """After a crash: offer to restore the documents that had unsaved changes. Returns how many were restored."""
         from .filesafety import PasswordRequired
         own = {self.tabs.widget(i).doc.recovery_id for i in range(self.tabs.count()) if isinstance(self.tabs.widget(i), Canvas)}
-        found = recovery.entries(own)
+        try:
+            found = recovery.entries(own)
+        except OSError as e:
+            self.statusBar().showMessage(f'Recovery folder unavailable: {e}')
+            return 0
         if not found:
             return 0
         names = "\n".join(f"  {m['title']}  ({time.strftime('%Y-%m-%d %H:%M', time.localtime(m['time']))})" for m in found)
         box = W.QMessageBox(self)
         box.setWindowTitle("Recover unsaved work")
+        box.setTextFormat(QtCore.Qt.PlainText)
         box.setIcon(W.QMessageBox.Question)
         box.setText(f"OpenRevu closed unexpectedly last time. It saved {len(found)} document(s) with unsaved changes:\n{names}")
         restore = box.addButton("Recover", W.QMessageBox.AcceptRole)
@@ -261,7 +266,7 @@ class Main(DocumentOps, W.QMainWindow):
         box.exec_()
         if box.clickedButton() is discard:
             for m in found:
-                recovery.remove(m["id"])
+                self._remove_recovery(m["id"])
             return 0
         if box.clickedButton() is not restore:
             return 0
@@ -277,9 +282,13 @@ class Main(DocumentOps, W.QMainWindow):
                     if not ok:
                         d = None
                         break
-                except Exception as e:   # damaged snapshot
-                    W.QMessageBox.warning(self, "Recover", f"{m['title']} could not be recovered: {e}")
-                    recovery.remove(m["id"])
+                except (OSError, MemoryError) as e:
+                    W.QMessageBox.warning(self, 'Recover', f"{m['title']} could not be opened. Snapshot kept: {e}")
+                    d = None
+                    break
+                except Exception as e:
+                    W.QMessageBox.warning(self, 'Recover', f"{m['title']} could not be recovered: {e}\n"
+                                          f"Snapshot kept at {m['file']}. Choose Discard to remove it.")
                     d = None
                     break
             if d is None:
@@ -666,11 +675,12 @@ class Main(DocumentOps, W.QMainWindow):
 
         m = mb.addMenu("&Measure")
         self._act(m, "Calibrate scale (drag a known length)", lambda: self.set_tool("Calibrate"))
+        self._act(m, 'Scale presets…', self.scale_preset)
         self._act(m, "Set scale by ratio…", self.scale_ratio)
         self._act(m, "Add viewport scale (drag a region)", lambda: self.set_tool("Viewport"))
         self.act_arch = self._act(m, "Show feet and inches (12' 6 1/2\")", self.toggle_arch_units)
         self.act_arch.setCheckable(True)
-        self._act(m, "Show scales", self.show_scales)
+        self._act(m, "Manage scales…", self.show_scales)
         self._act(m, 'Remove viewport…', self.remove_viewport)
         self._act(m, "Measurement summary…", self.show_summary)
         m.addSeparator()
@@ -678,6 +688,7 @@ class Main(DocumentOps, W.QMainWindow):
         self._act(m, "Find and count symbols…", lambda: start_search(self))
 
         s = mb.addMenu("&Sign")
+        markup_style.add_stamp_action(self, s)
         self._act(s, "Place visual signature", lambda: self.set_tool("Signature"))
         self._act(s, "Digitally sign (PKCS#12)…", self.digital_sign)
         self._act(s, "Verify signatures…", self.verify_signatures)
@@ -687,6 +698,7 @@ class Main(DocumentOps, W.QMainWindow):
             self, "OpenRevu", f"OpenRevu {__version__}\nFree PDF markup, measurement, and review tool.\nAGPL-3.0-or-later."))
 
         install(self, v)
+        workspaces.install(self, v)
 
     # ---------- toolbars ----------
     def _make_tool_action(self, name: str) -> W.QAction:
@@ -889,8 +901,7 @@ class Main(DocumentOps, W.QMainWindow):
                 lbl.setText("")
             return
         d, p = cv.doc, cv.current_page()
-        sc = d.scale_for(p)
-        self.lbl_scale.setText(f"Scale: 1 in = {sc.unit_per_pt * 72:.4g} {sc.unit}" + (" (viewports on page)" if any(v[0] == p for v in d.viewports) else ""))
+        scale_setup.update_scale_labels(self, d, p)
         self.lbl_page.setText(f"Page {p + 1} of {d.page_count}")
         pct = round(cv.zoom * 72 / 96 * 100)
         self.lbl_zoom.setText(f"{pct}%")
@@ -902,10 +913,7 @@ class Main(DocumentOps, W.QMainWindow):
         self.page_spin.setValue(p + 1)
         self.page_spin.blockSignals(False)
         self.page_lbl.setText(f" / {d.page_count} ")
-        sh = d.scale_for(p)
-        self.scale_lbl.setText(f"<b>Page {p + 1}</b><br>1 in on paper = {sh.unit_per_pt * 72:.4g} {sh.unit}<br>"
-                               f"Default: 1 in = {d.default_scale.unit_per_pt * 72:.4g} {d.default_scale.unit}<br>"
-                               f"Viewports on this page: {sum(1 for v in d.viewports if v[0] == p)}")
+
 
     # ---------- tabs / files ----------
     def open_dialog(self):
@@ -980,7 +988,7 @@ class Main(DocumentOps, W.QMainWindow):
         if getattr(self, 'peer_dialog', None) and self.peer_dialog.cv is cv:
             self.peer_dialog.stop('Review tab closed.')
             self.peer_dialog.hide()
-        recovery.remove(cv.doc.recovery_id)       # saved or discarded on purpose: no snapshot is needed
+        self._remove_recovery(cv.doc.recovery_id)
         self._autosave_rev.pop(cv.doc.recovery_id, None)
         if getattr(self, 'reference', None) and self.reference.source is cv:
             self.reference.close()
@@ -1050,10 +1058,16 @@ class Main(DocumentOps, W.QMainWindow):
         except ERRORS as e:
             W.QMessageBox.warning(self, "Save failed", str(e))
             return False
-        recovery.remove(d.recovery_id)
         self._autosave_rev.pop(d.recovery_id, None)
         self.statusBar().showMessage(("Saved. " + notice) if notice else "Saved")
+        self._remove_recovery(d.recovery_id)
         return True
+
+    def _remove_recovery(self, key):
+        try:
+            recovery.remove(key)
+        except OSError as e:
+            self.statusBar().showMessage(f'Could not remove old recovery snapshot: {e}')
 
     def save(self):
         if self._need_doc():
@@ -1612,8 +1626,10 @@ class Main(DocumentOps, W.QMainWindow):
             a = menu.addAction("Paste here")
             a.setEnabled(self.clipboard is not None)
             a.triggered.connect(lambda: self.paste_markup(pno, pt))
+            markup_style.add_context_actions(self, menu, None, pno, pt)
             return menu
         self.cv.add_selection_actions(menu, pt)
+        markup_style.add_context_actions(self, menu, markup, pno, pt)
         menu.addAction(tool_icon("properties"), "Properties").triggered.connect(lambda: self.show_panel("Properties"))
         menu.addSeparator()
         menu.addAction(tool_icon("copy"), "Copy").triggered.connect(self.copy_markup)

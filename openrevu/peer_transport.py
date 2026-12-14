@@ -29,6 +29,7 @@ _FRAME_TIMEOUT = 15
 _HEARTBEAT = 20
 _MAX_MESSAGE = 1024 * 1024
 _QUEUE_SIZE = 16
+MAX_GUESTS = 7
 
 
 def new_secret() -> str:
@@ -74,7 +75,7 @@ def _frame(cipher, counter, payload):
     return header + cipher.encrypt(counter.to_bytes(12, 'big'), payload, header)
 
 
-async def _receive(reader, cipher, events):
+async def _receive(reader, cipher, publish):
     counter = 0
     while True:
         header = await asyncio.wait_for(reader.readexactly(4), 3 * _HEARTBEAT)
@@ -89,10 +90,7 @@ async def _receive(reader, cipher, events):
         message = json.loads(payload.decode('utf-8'))
         if not isinstance(message, dict):
             raise ValueError('expected JSON object')
-        # Sole producer during a session; reserve space for disconnected.
-        if events.qsize() >= events.maxsize - 1:
-            raise queue.Full
-        events.put_nowait(('message', message))
+        publish(message)
 
 
 async def _transmit(writer, cipher, outbox, ready):
@@ -112,18 +110,36 @@ async def _transmit(writer, cipher, outbox, ready):
         await asyncio.wait_for(writer.drain(), _FRAME_TIMEOUT)
 
 
+class _HostEvents(queue.Queue):
+    def _put(self, item):
+        # Queue holds its mutex here. Don't let one fast guest fill every
+        # event slot while the PDF thread is editing or showing a dialog.
+        if item[0] == 'message':
+            client = item[1][0]
+            if sum(k == 'message' and v[0] == client for k, v in self.queue) >= 4:
+                raise queue.Full
+        super()._put(item)
+
+
 class Peer:
     """One-shot worker. Host binds address (port 0 selects a free port), accepts
-    one session at a time and keeps listening. Join connects once; create a new
+    one session by default and keeps listening. Join connects once; create a new
     Peer to retry. Use a specific bind IP to restrict listening interfaces.
 
     Drain events (bounded queue.Queue) regularly: ('listening', actual_port),
     ('connected', None), ('message', dict), ('disconnected', reason_str), or
     ('error', reason_str) for setup/handshake failures. Consumer overload closes
     the session; new sessions are refused until queue space returns.
+
+    With max_clients > 1 the host wraps connection events (including handshake
+    errors) as (kind, (client_id, value)). Pass this ID to send or drop. IDs
+    are unique per socket, not persistent identities. No automatic forwarding.
     """
 
-    def __init__(self, host: bool, address: str, port: int, secret: str):
+    def __init__(self, host: bool, address: str, port: int, secret: str, *, max_clients=1):
+        if type(max_clients) is not int or not 1 <= max_clients <= (MAX_GUESTS if host else 1):
+            raise ValueError('invalid client limit')
+        self._limit = max_clients
         if not isinstance(secret, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', secret):
             raise ValueError('expected a pairing code from new_secret()')
         self._secret = base64.urlsafe_b64decode(secret + '=')
@@ -131,14 +147,15 @@ class Peer:
             raise ValueError('invalid pairing code')
         if not isinstance(port, int) or not (0 if host else 1) <= port <= 65535:
             raise ValueError('invalid TCP port')
-        self.events = queue.Queue(maxsize=_QUEUE_SIZE + 2)
+        self.events = (_HostEvents if max_clients > 1 else queue.Queue)(maxsize=_QUEUE_SIZE + 2 * max_clients)
         self._host, self._address, self._port = host, address, port
         self._thread = threading.Thread(target=self._run, daemon=True, name='OpenRevu Peer')
         self._lock = threading.Lock()
         self._stopped = False
         self._worker = None
-        self._session = None
-        self._active = None
+        self._sessions = {}
+        self._active = {}
+        self._serial = 0
 
     def start(self) -> None:
         """Start once, without waiting for network I/O."""
@@ -159,18 +176,25 @@ class Peer:
 
     def _cancel(self, worker):
         # Server shutdown can wait for all accepted streams to close.
-        if self._active:
-            self._active.cancel()
+        for task in self._active.values():
+            task.cancel()
         worker.cancel()
 
-    def send(self, message: dict) -> bool:
+    def drop(self, client_id):
+        """Close only this connection, even if another joins in the meantime."""
+        with self._lock:
+            if not self._stopped and client_id in self._sessions:
+                loop, _, _, task = self._sessions[client_id]
+                loop.call_soon_threadsafe(task.cancel)
+
+    def send(self, message: dict, client_id=None) -> bool:
         """Queue a JSON object (<=1 MiB UTF-8) for the current session only.
 
         True means queued, not delivered. False if disconnected, stopped, full,
         oversized or not JSON encodable. Never waits for network I/O.
         """
         with self._lock:
-            session = self._session
+            session = self._sessions.get(client_id)
         if session is None or not isinstance(message, dict):
             return False
         try:
@@ -180,9 +204,9 @@ class Peer:
             return False
         if len(payload) > _MAX_MESSAGE:
             return False
-        loop, outbox, ready = session
+        loop, outbox, ready, _ = session
         with self._lock:
-            if self._stopped or self._session is not session:
+            if self._stopped or self._sessions.get(client_id) is not session:
                 return False
             try:
                 outbox.put_nowait(payload)
@@ -218,31 +242,49 @@ class Peer:
                 self._worker = None
 
     async def _accept(self, reader, writer):
-        if self._stopped or self._active or self.events.qsize() >= self.events.maxsize - 1:
+        if self._stopped or len(self._active) >= self._limit or not self._space(2):
             writer.close()
             return
-        self._active = asyncio.current_task()
+        self._serial += 1
+        client_id = self._serial if self._limit > 1 else None
+        self._active[client_id] = asyncio.current_task()
         try:
-            await self._serve(reader, writer)
+            await self._serve(reader, writer, client_id)
         finally:
-            self._active = None
+            del self._active[client_id]
 
-    async def _serve(self, reader, writer):
+    def _space(self, needed):
+        # Only the worker produces events. Reserve one terminal event for
+        # every socket, even those still in the handshake.
+        reserved = len(self._active) if self._host else 1
+        return self.events.qsize() + needed + reserved <= self.events.maxsize
+
+    async def _serve(self, reader, writer, client_id=None):
+        def emit(kind, value):
+            self.events.put_nowait((kind, (client_id, value) if self._limit > 1 else value))
+
+        def publish(message):
+            if not self._space(1):
+                raise queue.Full
+            emit('message', message)
+
         tasks = []
         connected = False
         reason = 'Stopped'
         try:
             tx, rx = await asyncio.wait_for(
                 _handshake(reader, writer, self._host, self._secret), _HANDSHAKE_TIMEOUT)
+            if not self._space(1):
+                raise queue.Full
             outbox, ready = queue.Queue(maxsize=_QUEUE_SIZE), asyncio.Event()
             with self._lock:
                 if self._stopped:
                     return
-                self._session = asyncio.get_running_loop(), outbox, ready
+                self._sessions[client_id] = asyncio.get_running_loop(), outbox, ready, asyncio.current_task()
             connected = True
-            self.events.put_nowait(('connected', None))
+            emit('connected', None)
             tasks = [asyncio.create_task(_transmit(writer, tx, outbox, ready)),
-                     asyncio.create_task(_receive(reader, rx, self.events))]
+                     asyncio.create_task(_receive(reader, rx, publish))]
             await asyncio.gather(*tasks)
         except (asyncio.TimeoutError, TimeoutError):
             reason = 'Connection timed out'
@@ -254,13 +296,13 @@ class Peer:
             reason = 'Connection closed' if connected else 'Pairing failed or host busy'
         finally:
             with self._lock:
-                self._session = None
+                self._sessions.pop(client_id, None)
             for task in tasks:
                 task.cancel()
             # Never let a peer that stopped reading stall shutdown while
             # asyncio flushes buffered writes from a failed session.
             writer.transport.abort()
             if connected:
-                self.events.put_nowait(('disconnected', reason))
+                emit('disconnected', reason)
             elif not self._stopped:
-                self.events.put_nowait(('error', reason))
+                emit('error', reason)

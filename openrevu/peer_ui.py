@@ -1,9 +1,10 @@
-"""Opt-in one-to-one review. Network work is isolated from the Qt/PDF thread."""
+"""Opt-in direct group review. Network work is isolated from the Qt/PDF thread."""
 import ipaddress
 import queue
 from PyQt5 import QtCore, QtNetwork, QtWidgets as W
-from .peer_transport import Peer, new_secret
+from .peer_transport import MAX_GUESTS, Peer, new_secret
 from .review import Review
+from .review_host import ReviewHost
 
 
 def open_review(window):
@@ -22,7 +23,8 @@ class PeerDialog(W.QDialog):
     def __init__(self, window):
         super().__init__(window, windowTitle='Peer review')
         self.main = window
-        self.cv = self.peer = self.review = None
+        self.cv = self.peer = self.review = self.room = None
+        self.member_count = 0
         self.timer = QtCore.QTimer(self, interval=200)
         self.timer.timeout.connect(self.tick)
         self.badge = W.QPushButton('Peer review', window)
@@ -31,8 +33,9 @@ class PeerDialog(W.QDialog):
         self.badge.hide()
         self.setFixedWidth(465)
         layout = W.QVBoxLayout(self)
-        layout.addWidget(W.QLabel('Open identical saved copies on two computers. Share new shapes, notes, '
-                                  'text, ink, replies and statuses on those markups — not the PDF or measurements.', wordWrap=True))
+        layout.addWidget(W.QLabel(f'Up to {MAX_GUESTS + 1} people · Open identical saved PDFs. The host relays new '
+                                  'shapes, ink, notes, text, replies and statuses to the group. PDFs, existing '
+                                  'markups and measurements are not sent.', wordWrap=True))
         self.mode = W.QComboBox()
         self.mode.addItems(['Host a review', 'Join with an invitation'])
         self.mode.currentIndexChanged.connect(self.configure)
@@ -44,12 +47,15 @@ class PeerDialog(W.QDialog):
         self.address.addItem('127.0.0.1')
         layout.addWidget(self.address)
         self.invite = W.QLineEdit(placeholderText='Paste invitation')
+        self.invite.setEchoMode(W.QLineEdit.Password)
+        self.invite.setMaxLength(128)
         layout.addWidget(self.invite)
         self.copy = W.QPushButton('Copy invitation')
         self.copy.clicked.connect(lambda: W.QApplication.clipboard().setText(self.invite.text()))
         layout.addWidget(self.copy)
-        layout.addWidget(W.QLabel('Use a trusted LAN or VPN. Share the invitation privately: anyone with it can '
-                                  'edit this session. Disconnect to revoke it. Each person saves their own PDF.', wordWrap=True))
+        layout.addWidget(W.QLabel('Use a trusted LAN or VPN. Share invitations privately: anyone with one can '
+                                  'read and edit the review until the host disconnects. Keep the review tab active. '
+                                  'Each person saves their own PDF.', wordWrap=True))
         self.status = W.QLabel(wordWrap=True, textFormat=QtCore.Qt.PlainText)
         layout.addWidget(self.status)
         bar = W.QHBoxLayout()
@@ -94,7 +100,9 @@ class PeerDialog(W.QDialog):
                     address, port = str(ipaddress.IPv4Address(address)), int(port)
                 except ValueError:
                     raise ValueError('Paste the full invitation from the host.') from None
-            self.peer = Peer(host, address, port, self.secret)
+            self.peer = Peer(host, address, port, self.secret, max_clients=MAX_GUESTS if host else 1)
+            self.room = ReviewHost(self.review, self.peer) if host else None
+            self.member_count = 1
             self.peer.start()
         except (ValueError, RuntimeError, OSError) as e:
             return self.stop(str(e))
@@ -111,7 +119,8 @@ class PeerDialog(W.QDialog):
         self.timer.stop()
         if self.peer:
             self.peer.stop()
-        self.peer = self.review = self.cv = self.secret = None
+        self.peer = self.review = self.cv = self.secret = self.room = None
+        self.member_count = 0
         self.mode.setEnabled(True)
         self.address.setEnabled(True)
         self.start.setEnabled(True)
@@ -128,6 +137,8 @@ class PeerDialog(W.QDialog):
         self.timer.stop()
         try:
             self._poll()
+        except ConnectionError:
+            self._offline('Connection unavailable')
         except Exception as exc:
             self.stop(f'Review stopped: {exc or "Invalid review message"}')
             self.main.cv.select(None)
@@ -138,14 +149,25 @@ class PeerDialog(W.QDialog):
 
     def send(self, data):
         if not self.peer.send(data):
-            raise RuntimeError('Connection unavailable. Check your copies before restarting.')
+            raise ConnectionError
+
+    def _offline(self, reason):
+        self.review.ready = False
+        self.peer.stop()
+        self.peer = None
+        self.member_count = 1
+        self.start.setText('Reconnect')
+        self.start.setEnabled(True)
+        self.message(f'{reason}. Reconnect to merge offline edits.', 'Review offline')
 
     def _poll(self):
         r = self.review
         changed = r.capture()
-        if changed and r.ready:
+        if changed and r.ready and not r.host:
             self.send(r.state())
-        while True:
+        applied = False
+        # Bound work even if a guest is continuously sending messages.
+        for _ in range(12):
             try:
                 kind, value = self.peer.events.get_nowait()
             except queue.Empty:
@@ -154,30 +176,41 @@ class PeerDialog(W.QDialog):
                 self.invite.setText(f'{self.address.currentText()}:{value}:{self.secret}')
                 self.invite.show()
                 self.copy.show()
-                self.message('Waiting for your peer…', 'Hosting review')
+            elif r.host:
+                if kind == 'error' and not isinstance(value, tuple):
+                    return self.stop(value)
+                applied |= self.room.handle(kind, *value)
             elif kind == 'connected':
                 self.send(r.hello())
             elif kind == 'message':
                 initial = not r.ready
-                if r.receive(value):
-                    self.cv.select(None)
-                    self.cv.invalidate()
-                    self.main._after_change()
-                if initial:
-                    self.send(r.state())
+                if not initial and value.get('type') == 'members':
+                    count = value.get('count')
+                    if value.keys() != {'type', 'count'} or type(count) is not int or not 2 <= count <= MAX_GUESTS + 1:
+                        raise ValueError('Invalid review member count')
+                    self.member_count = count
+                else:
+                    applied |= r.receive(value)
+                    if initial:
+                        self.send(r.state())
             elif kind in ('disconnected', 'error'):
-                r.ready = False
-                if not r.host:
-                    self.peer.stop()
-                    self.peer = None
-                    self.start.setText('Reconnect')
-                    self.start.setEnabled(True)
-                    return self.message(f'{value}. Reconnect to merge offline edits.', 'Review offline')
-                if not self.invite.text():
-                    return self.stop(value)
-                self.message(f'{value}. Waiting for reconnection…', 'Review offline')
-        if r.ready:
-            n = len(r.local)
-            warning = f' · {r.conflicts} conflicting edits resolved by version; Undo restores the previous copy.' if r.conflicts else ''
-            self.message(f'Encrypted direct connection · {n} shared markups{warning}',
-                         'Review live' if not r.conflicts else 'Review · conflict')
+                self._offline(value)
+                break
+        if applied:
+            self.cv.select(None)
+            self.cv.invalidate()
+            self.main._after_change()
+        warning = ''
+        if r.host:
+            self.room.flush(changed or applied)
+            self.member_count = len(self.room.members) + 1
+            warning = self.room.warning
+            if not r.ready and self.invite.text():
+                return self.message(f'Hosting · 1 member (you). Waiting for guests… {warning}', 'Hosting · 1')
+        if r.ready and self.member_count > 1:
+            if r.conflicts:
+                warning += f' {r.conflicts} conflicting edits resolved by version; Undo restores the previous copy.'
+            role = 'Hosting' if r.host else 'Joined'
+            badge = 'Review · conflict' if r.conflicts else 'Review live'
+            self.message(f'{role} · Encrypted · {self.member_count} members including you · '
+                         f'{len(r.local)} shared markups. {warning}', f'{badge} · {self.member_count}')

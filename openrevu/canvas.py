@@ -670,20 +670,19 @@ class Canvas(SelectionOps, W.QGraphicsView):
                 self._done(None)
             return
         elif t == "Viewport":
-            txt, ok = W.QInputDialog.getText(self, "Viewport scale", "paper inches : real length : unit  (e.g. 0.5:1:ft)", text="0.25:1:ft")
-            if ok:
-                try:
-                    pi, rl, un = txt.split(":")
-                    from .scale_prompt import scale_choice
-                    sc = Scale.from_ratio(float(pi), float(rl), un.strip())
-                    choice = scale_choice(self, self.doc, [pno])
-                    if choice is None:
-                        return
-                    d.add_viewport(pno, r, sc, recalculate=choice)
-                    self.status.emit("Viewport added: measurements inside it use its own scale")
-                    self._done(None)
-                except ValueError as e:
-                    self.status.emit(f"Invalid viewport: {e}")
+            from .scale_prompt import scale_choice, viewport_scale
+            try:
+                sc = viewport_scale(self)
+                if sc is None:
+                    return
+                choice = scale_choice(self, d, [pno])
+                if choice is None:
+                    return
+                d.add_viewport(pno, r, sc, recalculate=choice)
+                self.status.emit("Viewport added: measurements inside it use its own scale")
+                self._done(None)
+            except ValueError as e:
+                self.status.emit(f"Invalid viewport: {e}")
             return
         self._done([pno])
 
@@ -748,21 +747,19 @@ class Canvas(SelectionOps, W.QGraphicsView):
         unit, ok = W.QInputDialog.getItem(self, "Calibrate", "Unit:", list(UNITS), 4, False)
         if not ok:
             return
-        scope, ok = W.QInputDialog.getItem(self, "Calibrate", "Apply to:", ["This page", "All pages"], 0, False)
-        if not ok:
-            return
         try:
             sc = Scale.from_calibration(a, b, ln, unit)
         except ValueError as e:
             return self.status.emit(str(e))
-        from .scale_prompt import scale_choice
-        choice = scale_choice(self, self.doc, None if scope == 'All pages' else [pno])
+        from .scale_prompt import scale_choice, scale_targets
+        target = scale_targets(self, self.doc, pno)
+        if target is None:
+            return
+        pages, kwargs, scope = target
+        choice = scale_choice(self, self.doc, pages)
         if choice is None:
             return
-        if scope == "All pages":
-            self.doc.set_scale(sc, reset_pages=True, recalculate=choice)
-        else:
-            self.doc.set_scale(sc, page=pno, recalculate=choice)
+        self.doc.set_scale(sc, **kwargs, recalculate=choice)
         self.status.emit(f"Scale set: {ln} {unit} = {fitz.Point(a).distance_to(b):.1f} pt ({scope.lower()})")
         return True
 
